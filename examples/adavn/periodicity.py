@@ -66,7 +66,7 @@ def report(times, data, period, skip, consecutive, relative_tolerance):
           "cycle_mean_drift,tolerance,beat_pass")
     if not len(times):
         print("Completed beats: 0. Periodicity was not established.")
-        return
+        return False
     completed = int(np.floor((times[-1] + 1e-10 * period) / period))
     first = max(skip, int(np.ceil((times[0] - 1e-10 * period) / period)))
     streak = 0
@@ -86,9 +86,11 @@ def report(times, data, period, skip, consecutive, relative_tolerance):
                   f"{drift[column]:.9g},{tolerance[column]:.9g},{int(passed)}")
         streak = streak + 1 if passed else 0
         previous = current
-    result = "Periodicity criterion met." if streak >= consecutive else "Periodicity was not established."
+    passed = streak >= consecutive
+    result = "Periodicity criterion met." if passed else "Periodicity was not established."
     print(f"Simulated time: {times[-1]:.12g} s. Completed beats: {completed}. "
           f"Consecutive passing comparisons: {streak}. {result}")
+    return passed
 
 
 def main():
@@ -98,6 +100,8 @@ def main():
     parser.add_argument("--skip-beats", type=int, default=1)
     parser.add_argument("--consecutive", type=int, default=3)
     parser.add_argument("--relative-tolerance", type=float, default=0.01)
+    parser.add_argument("--stop-file", type=Path,
+                        help="Create the solver's optional stop marker when the criterion passes")
     args = parser.parse_args()
     if not (np.isfinite(args.period) and args.period > 0 and args.skip_beats >= 0
             and args.consecutive > 0 and np.isfinite(args.relative_tolerance)
@@ -105,8 +109,10 @@ def main():
         parser.error("Invalid period, beat counts, or relative tolerance")
     try:
         times, data = read_diagnostics(args.diagnostics)
-        report(times, data, args.period, args.skip_beats, args.consecutive,
-               args.relative_tolerance)
+        passed = report(times, data, args.period, args.skip_beats, args.consecutive,
+                        args.relative_tolerance)
+        if passed and args.stop_file is not None:
+            args.stop_file.touch()
     except (OSError, ValueError) as error:
         parser.error(str(error))
 
