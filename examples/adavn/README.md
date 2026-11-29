@@ -16,7 +16,7 @@ on one linear cell in rank piece 4 in both runs. The exporter selects the cell b
 vessel labels and obtains the section endpoints from its linear area
 profile. The interval avoids junctions. [V3 calibration](https://github.com/dealii-X/dealii-X/issues/42) ·
 [Coupling integration](https://github.com/dealii-X/dealii-X/issues/16) ·
-[MetricFlowX tabulated cardiac input](https://github.com/dealii-X/metric-flow-x/issues/10) ·
+[MetricFlowX tabulated cardiac input](https://github.com/luca-heltai/metric-flow-x/issues/10) ·
 [V3 comparison release](https://github.com/dealii-X/dealii-X/releases/tag/mox-calibration-v3-2026-11-02).
 
 The reference lumen at each axial station is the time-mean radius of the
@@ -45,13 +45,15 @@ release comparison bundle alone does not contain the full raw time series.
 The exporter checks the run identity, prepared input hashes and saved
 outputs against the campaign evidence.
 
-Run the following from a shell with the existing spackgpu-v2 stack active.
-`source_dir` is the ExaBrain checkout, `build_dir` is a separate build,
-`dealii_prefix` is the matching deal.II install, and `CCACHE_DIR` points
-to the shared workspace cache. Use a compute node with an active
-allocation.
+Set `spackgpu_v2_env` to the existing stack's activation script.
+`source_dir` is the absolute ExaBrain checkout, `build_dir` is a separate
+absolute build directory, `dealii_prefix` is the matching deal.II install,
+and `CCACHE_DIR` points to the shared workspace cache. Use a compute node
+with an active allocation.
 
 ```sh
+source "$spackgpu_v2_env"
+export PATH="$dealii_prefix/bin:$PATH"
 export CCACHE_BASEDIR="$(dirname "$source_dir")" CCACHE_NOHASHDIR=true
 prefix_maps=
 for kind in file debug macro; do
@@ -71,8 +73,9 @@ requires meshio. Set `database` to the campaign's absolute `runs` path.
 Use a fresh run directory for each case and size. Carry the mesh and
 forcing selection together by rerunning preparation after a selection
 change. For smoke tests shorten `Time/End time`, for example to 2.4 s
-for three physiological beats. For 40 equal steps per beat, use 0.02 s
-for physiological and 0.01818181818181818 s for severe.
+for three physiological beats or to 2.181818181818182 s for three
+severe beats. For 80 equal steps per beat use 0.01 s for physiological
+and 0.009090909090909091 s for severe.
 
 ```sh
 mkdir -p "$run_dir/output"
@@ -210,3 +213,52 @@ hashes agree with the published report. The arterial stiffness factors
 are 1.160612 and 1.978399 for physiological and severe, respectively.
 The corresponding peripheral resistance factors are 0.880331 and 1.231054,
 and the terminal compliance factors are 0.861614 and 0.505459.
+
+The Release build used GCC 12.3.0, deal.II 9.8.0, Open MPI 5.0.10, and
+Trilinos 16.1.0 with the CPU MUMPS 5.9.0 backend. The BLR-GMRES branch
+selects the local MUMPS wrapper when the installed deal.II wrapper lacks
+`get_cntl()`. The example uses MumpsDirect.
+
+| Profile | Radial × circumferential × axial cells | Actual total DoFs | Minimum reference cell Jacobian (mm³) | Verified stage |
+| --- | ---: | ---: | ---: | --- |
+| tiny | 2 × 16 × 10 | 10,608 | 0.424218 | Three-beat solves for both inputs |
+| small | 4 × 40 × 21 | 97,280 | 0.0377462 | Setup, 4 ranks |
+| medium | 8 × 96 × 50 | 1,033,056 | 0.00315853 | Setup, 8 ranks |
+| large | 16 × 216 × 114 | 10,216,152 | 0.000300443 | Setup, 16 ranks |
+
+The two tiny smoke runs used 12 MPI ranks and one thread per rank.
+Each completed 120 fixed steps and exited successfully. The physiological
+run took 74.79 s wall time for 2.4 s simulated at a 0.02 s step.
+The severe run took 74.55 s wall time for 2.181818 s simulated at a
+0.018181818 s step. Equivalent-phase wall displacements in the two
+unramped beats matched within 4.4e-16 mm. A constant-area run produced
+less than 5e-19 mm wall motion. The executable rejected duplicate CSV
+stations and a stale selection marker with explicit errors.
+
+| Beat 3 observable | Physiological min to max | Severe min to max |
+| --- | ---: | ---: |
+| Prescribed lumen displacement at midlength (µm) | −23.18 to +31.63 | −18.02 to +23.02 |
+| Mean radial tissue displacement (µm) | −11.62 to +16.15 | −9.05 to +11.72 |
+| Mean interstitial pressure (Pa gauge) | −3.04 to +1.70 | −2.13 to +1.36 |
+| Mean volumetric strain (`J - 1`) | −3.78e-5 to +4.80e-5 | −2.92e-5 to +3.46e-5 |
+| Minimum local volume ratio | 0.99804 | 0.99856 |
+
+The physiological input produces larger beat-three excursions in all
+three tissue observables for this section. These sample responses still
+include any residual startup drift and depend on the imposed drainage and
+end restraint.
+
+The original quarter-cylinder compression-relaxation input ran with
+ADAVN disabled on the integrated build. It completed 50 steps covering
+60 simulated seconds with 11,616 DoFs on six ranks, in 84.59 s wall time.
+Tracked time, displacements, pore pressure, deformed volume and axial
+residual reaction matched the isolated baseline to printed precision.
+
+In the first physiological run configured for 600 s, the 0.02 s
+step met the periodicity criterion at beat 5 (4.0 s). The monitor
+requested a clean early exit. ExaBrain finished beat 6 at 4.8 s
+simulated, in 145.22 s wall time on 12 ranks. At the exit beat the
+maximum successive-waveform differences for mean pressure, RMS
+pressure, and mean volumetric strain were 0.00855 Pa, 0.00991 Pa, and
+5.99e-7. The corresponding cycle-mean drifts were 0.00772 Pa, 0.00130 Pa,
+and 5.36e-7.
