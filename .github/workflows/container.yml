@@ -1,0 +1,227 @@
+name: Container
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/container.yml
+      - .dockerignore
+      - CMakeLists.txt
+      - Dockerfile
+      - nonlinear-poro-viscoelasticity.cc
+      - docker/**
+  push:
+    branches: [main, codex/exabrain-container]
+    tags: ['v[0-9]*']
+  workflow_dispatch:
+  schedule:
+    - cron: '0 0 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ${{ github.repository == 'luca-heltai/ExaBrain' && 'ghcr.io/luca-heltai/exabrain' || 'ghcr.io/brainiacs-group/exabrain' }}
+  STAGING_TAG: run-${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+  prepare:
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.repository == 'BRAINIACS-Group/ExaBrain' &&
+       (github.ref == 'refs/heads/main' ||
+        (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')))) ||
+      (github.repository == 'luca-heltai/ExaBrain' && github.event_name == 'push' &&
+       github.ref == 'refs/heads/codex/exabrain-container')
+    runs-on: ubuntu-24.04
+    outputs:
+      base: ${{ steps.inputs.outputs.base }}
+      fingerprint: ${{ steps.inputs.outputs.fingerprint }}
+      reuse: ${{ steps.registry.outputs.digest }}
+      publish: ${{ github.event_name != 'pull_request' && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.ref_type == 'tag' && '0' || '1' }}
+      - name: Verify the release tag is on main
+        if: github.ref_type == 'tag'
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          git merge-base --is-ancestor HEAD origin/main
+      - uses: docker/setup-buildx-action@v3
+      - name: Pin the deal.II image and fingerprint the build inputs
+        id: inputs
+        run: |
+          set -euo pipefail
+          image=$(sed -n 's/^ARG DEAL_II_IMAGE=//p' Dockerfile)
+          digest=$(docker buildx imagetools inspect "$image" --format '{{.Manifest.Digest}}')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          base="${image%%@*}@$digest"
+          fingerprint=$(
+            {
+              printf '%s\n' "$base"
+              git ls-files -z -- Dockerfile .dockerignore CMakeLists.txt \
+                nonlinear-poro-viscoelasticity.cc docker .github/workflows/container.yml \
+                | sort -z | xargs -0 -r sha256sum
+            } | sha256sum | cut -d ' ' -f 1
+          )
+          printf 'base=%s\nfingerprint=%s\n' "$base" "$fingerprint" >> "$GITHUB_OUTPUT"
+          printf 'deal.II image: `%s`\n\nBuild fingerprint: `%s`\n' "$base" "$fingerprint" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Look up a tested image for these inputs
+        id: registry
+        if: github.event_name != 'pull_request' && github.repository == 'BRAINIACS-Group/ExaBrain' && github.ref == 'refs/heads/main'
+        env:
+          FINGERPRINT: ${{ steps.inputs.outputs.fingerprint }}
+        run: |
+          set -euo pipefail
+          status=$(curl --silent --show-error --retry 2 --connect-timeout 20 --max-time 60 \
+            -o "$RUNNER_TEMP/registry-token.json" -w '%{http_code}' \
+            "https://ghcr.io/token?service=ghcr.io&scope=repository:${IMAGE#ghcr.io/}:pull")
+          # Anonymous access can be denied before the package exists.
+          if [[ "$status" == 403 ]]; then exit 0; fi
+          [[ "$status" == 200 ]]
+          token=$(jq -er .token "$RUNNER_TEMP/registry-token.json")
+          status=$(curl --silent --show-error --retry 2 --connect-timeout 20 --max-time 60 \
+            -H "Authorization: Bearer $token" \
+            -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' \
+            -o "$RUNNER_TEMP/manifest.json" -w '%{http_code}' \
+            "https://ghcr.io/v2/${IMAGE#ghcr.io/}/manifests/inputs-$FINGERPRINT")
+          case "$status" in
+            200)
+              jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] |
+                     (index("amd64") != null and index("arm64") != null)' "$RUNNER_TEMP/manifest.json"
+              digest=$(docker buildx imagetools inspect "$IMAGE:inputs-$FINGERPRINT" --format '{{.Manifest.Digest}}')
+              [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+              printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+              printf 'Reusing tested image `%s@%s`.\n' "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            404) ;;
+            *)
+              printf 'Registry lookup failed with HTTP %s.\n' "$status" >&2
+              exit 1
+              ;;
+          esac
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.reuse == ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reserve space for the deal.II SDK image
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
+          df -h /
+      - uses: docker/setup-buildx-action@v3
+      - name: Name this architecture candidate
+        run: printf 'CANDIDATE=%s:%s-%s\n' "$IMAGE" "$STAGING_TAG" "$ARCH" >> "$GITHUB_ENV"
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          platforms: linux/${{ matrix.arch }}
+          tags: ${{ env.CANDIDATE }}
+          build-args: |
+            DEAL_II_IMAGE=${{ needs.prepare.outputs.base }}
+            VCS_REF=${{ github.sha }}
+            SOURCE_URL=${{ github.server_url }}/${{ github.repository }}
+            VERSION=${{ github.ref_name }}
+          cache-from: type=gha,scope=exabrain-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=exabrain-${{ matrix.arch }}
+      - name: Run the installed Release and Debug applications
+        run: |
+          set -euo pipefail
+          for config in Release Debug; do
+            docker run --rm --entrypoint /opt/exabrain/share/exabrain/smoke-test.sh "$CANDIDATE" "$config"
+          done
+      - uses: docker/login-action@v3
+        if: needs.prepare.outputs.publish == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the tested architecture
+        if: needs.prepare.outputs.publish == 'true'
+        run: docker push "$CANDIDATE"
+
+  publish:
+    needs: [prepare, build]
+    if: >-
+      ${{ !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.publish == 'true' &&
+          (needs.build.result == 'success' || needs.prepare.outputs.reuse != '') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      FINGERPRINT: ${{ needs.prepare.outputs.fingerprint }}
+      REUSE_DIGEST: ${{ needs.prepare.outputs.reuse }}
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish or reuse the tested multi-architecture index
+        run: |
+          set -euo pipefail
+          if [[ -n "$REUSE_DIGEST" ]]; then
+            # The reused image keeps the revision that originally built it.
+            digest="$REUSE_DIGEST"
+            docker buildx imagetools create --tag "$IMAGE:main" "$IMAGE@$digest"
+          else
+            sha_ref="$IMAGE:sha-$GITHUB_SHA"
+            output_ref="$sha_ref"
+            tags=(--tag "$sha_ref")
+            if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+              output_ref="$IMAGE:$GITHUB_REF_NAME"
+              tags=(--tag "$output_ref")
+              # A main build may already have published this revision. Keep its
+              # SHA tag while the release gets its own versioned OCI metadata.
+              if existing=$(docker buildx imagetools inspect "$sha_ref" --format '{{.Manifest.Digest}}' 2>&1); then
+                [[ "$existing" =~ ^sha256:[0-9a-f]{64}$ ]]
+              elif [[ "$existing" == "ERROR: $sha_ref: not found" ]]; then
+                tags+=(--tag "$sha_ref")
+              else
+                printf '%s\n' "$existing" >&2
+                exit 1
+              fi
+            elif [[ "$IMAGE" == ghcr.io/brainiacs-group/exabrain ]]; then
+              tags+=(--tag "$IMAGE:main" --tag "$IMAGE:inputs-$FINGERPRINT")
+            fi
+            docker buildx imagetools create "${tags[@]}" \
+              "$IMAGE:$STAGING_TAG-amd64" "$IMAGE:$STAGING_TAG-arm64"
+            digest=$(docker buildx imagetools inspect "$output_ref" --format '{{.Manifest.Digest}}')
+          fi
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf '%s@%s\n' "$IMAGE" "$digest" > container-image.txt
+          printf '### Published container\n\n`%s@%s`\n' "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: container-image
+          path: container-image.txt
+      - name: Verify anonymous access on both architectures
+        run: |
+          set -euo pipefail
+          DOCKER_CONFIG=$(mktemp -d) docker manifest inspect "$(cat container-image.txt)" |
+            jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] |
+                   (index("amd64") != null and index("arm64") != null)'

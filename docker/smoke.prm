@@ -1,0 +1,14 @@
+subsection Geometry
+  set Geometry type = Ehlers_cube_consolidation
+  set Global refinement = 1
+  set Load value = -100
+end
+
+subsection Time
+  set End time = 0.002
+  set Time step size = 0.002
+end
+
+subsection Output parameters
+  set Output files = none
+end

@@ -37,6 +37,7 @@
 // related ones. They have been discussed in detail in previous tutorial
 // programs, so you need only refer to past tutorials for details.
 
+#include <deal.II/base/config.h>
 #include <deal.II/base/function.h>
 #include <deal.II/base/parameter_handler.h>
 #include <deal.II/base/point.h>
@@ -47,7 +48,6 @@
 #include <deal.II/base/work_stream.h>
 #include <deal.II/base/mpi.h>
 #include <deal.II/base/quadrature_point_data.h>
-#include <deal.II/base/std_cxx11/shared_ptr.h>
 #include <deal.II/base/geometric_utilities.h>
 
 #include <deal.II/differentiation/ad.h>
@@ -103,8 +103,13 @@
 #include <deal.II/physics/elasticity/kinematics.h>
 #include <deal.II/physics/elasticity/standard_tensors.h>
 
+#if DEAL_II_VERSION_GTE(9, 7, 0)
+#  include <Amesos_config.h>
+#endif
+
 #include <iostream>
 #include <fstream>
+#include <memory>
 #include <numeric>
 #include <iomanip>
 #include <string>
@@ -117,6 +122,8 @@
 namespace NonLinearPoroViscoElasticity
 {
     using namespace dealii;
+    using dealii::Functions::ConstantFunction;
+    using dealii::Functions::ZeroFunction;
 
 // @sect3{Run-time parameters}
 //
@@ -2513,14 +2520,18 @@ namespace NonLinearPoroViscoElasticity
 
         if (apply_dirichlet_bc)
         {
+#if DEAL_II_VERSION_GTE(9, 6, 0)
+          constraints.reinit(locally_owned_dofs, locally_relevant_dofs);
+#else
           constraints.clear();
+#endif
           make_dirichlet_constraints(constraints);
         }
         else
         {
-          for (unsigned int i=0; i<dof_handler_ref.n_dofs(); ++i)
-            if (constraints.is_inhomogeneously_constrained(i) == true)
-              constraints.set_inhomogeneity(i,0.0);
+          for (const auto &line : constraints.get_lines())
+            if (line.inhomogeneity != 0.0)
+              constraints.set_inhomogeneity(line.index, 0.0);
         }
 
         constraints.close();
@@ -2549,12 +2560,12 @@ namespace NonLinearPoroViscoElasticity
         //hanging_node_constraints.close();
 
         // Count the number of DoFs in each block
-        // dofs_per_block.clear();
-        // dofs_per_block.resize(n_blocks);
-        // DoFTools::count_dofs_per_block(dof_handler_ref, dofs_per_block, block_component);
-
-        dofs_per_block =
-        DoFTools::count_dofs_per_fe_block(dof_handler_ref, block_component);
+#if DEAL_II_VERSION_GTE(9, 2, 0)
+        dofs_per_block = DoFTools::count_dofs_per_fe_block(dof_handler_ref, block_component);
+#else
+        dofs_per_block.assign(n_blocks, 0);
+        DoFTools::count_dofs_per_block(dof_handler_ref, dofs_per_block, block_component);
+#endif
         
         // Setup the sparsity pattern and tangent matrix
         all_locally_owned_dofs = DoFTools::locally_owned_dofs_per_subdomain (dof_handler_ref);
@@ -2656,7 +2667,11 @@ namespace NonLinearPoroViscoElasticity
         TrilinosWrappers::BlockSparsityPattern bsp (locally_owned_partitioning,
                                                     mpi_communicator);
 
+#if DEAL_II_VERSION_GTE(9, 6, 0)
+        hanging_node_constraints.reinit(locally_owned_dofs, locally_relevant_dofs);
+#else
         hanging_node_constraints.clear();
+#endif
         DoFTools::make_hanging_node_constraints(dof_handler_ref,hanging_node_constraints);
         hanging_node_constraints.close();
 
@@ -3404,7 +3419,11 @@ namespace NonLinearPoroViscoElasticity
            SolverControl solver_control (tangent_matrix_nb.m(),					// (maximum number of iterations, tolerance)
                                          1.0e-6 * system_rhs_nb.l2_norm());
            TrilinosWrappers::SolverDirect::AdditionalData additional_data;		// select solver type
-           additional_data.solver_type = "Amesos_Superludist";						// default: Amesos_Klu
+#if DEAL_II_VERSION_GTE(9, 7, 0) && defined(HAVE_AMESOS_MUMPS) && !defined(HAVE_AMESOS_SUPERLUDIST)
+           additional_data.solver_type = "Amesos_Mumps";
+#else
+           additional_data.solver_type = "Amesos_Superludist";
+#endif
            TrilinosWrappers::SolverDirect solver (solver_control, additional_data);
 
            double start = MPI_Wtime();
@@ -3432,73 +3451,6 @@ namespace NonLinearPoroViscoElasticity
         	   solve_linear_system_time.close();
            }
      }
-
-    //Class to be able to output results correctly when using Paraview
-    template<int dim, class DH=DoFHandler<dim> >
-    class FilteredDataOut : public DataOut<dim, DH>
-    {
-        public:
-          FilteredDataOut ()
-          {}
-
-          virtual ~FilteredDataOut() {}
-          virtual typename DataOut<dim, DH>::cell_iterator
-          first_cell ()
-          {
-            typename DataOut<dim, DH>::cell_iterator cell = this->dofs->begin_active();
-            while ((cell != this->dofs->end()) && (!cell->is_locally_owned()))
-              ++cell;
-            return cell;
-          }
-
-          virtual typename DataOut<dim, DH>::cell_iterator
-          next_cell (const typename DataOut<dim, DH>::cell_iterator &old_cell)
-          {
-            if (old_cell != this->dofs->end())
-              {
-                const IteratorFilters::LocallyOwnedCell predicate{};
-                return
-                  ++(FilteredIterator<typename DataOut<dim, DH>::cell_iterator>
-                     (predicate,old_cell));
-              }
-            else
-              return old_cell;
-          }
-    };
-
-    template<int dim, class DH=DoFHandler<dim> >
-     class FilteredDataOutFaces : public DataOutFaces<dim,DH>
-     {
-         public:
-           FilteredDataOutFaces ()
-           {}
-
-           virtual ~FilteredDataOutFaces() {}
-
-           virtual typename DataOutFaces<dim,DH>::cell_iterator
-           first_cell ()
-           {
-             typename DataOutFaces<dim,DH>::cell_iterator
-             cell = this->dofs->begin_active();
-             while ((cell!=this->dofs->end()) && (!cell->is_locally_owned()))
-               ++cell;
-             return cell;
-           }
-
-           virtual typename DataOutFaces<dim,DH>::cell_iterator
-           next_cell (const typename DataOutFaces<dim, DH>::cell_iterator &old_cell)
-           {
-             if (old_cell!=this->dofs->end())
-             {
-                 const IteratorFilters::LocallyOwnedCell predicate{};
-                 return
-                   ++(FilteredIterator<typename DataOutFaces<dim,DH>::cell_iterator>
-                      (predicate,old_cell));
-             }
-             else
-               return old_cell;
-           }
-     };
 
     //Class to compute gradient of the pressure
     template <int dim>
@@ -3903,7 +3855,6 @@ namespace NonLinearPoroViscoElasticity
 
         // Add the results to the solution to create the output file for Paraview
         DataOut<dim> data_out;
-        //FilteredDataOut<dim> data_out;
         std::vector<DataComponentInterpretation::DataComponentInterpretation>
           comp_type(dim,
                     DataComponentInterpretation::component_is_part_of_vector);
@@ -4238,7 +4189,6 @@ namespace NonLinearPoroViscoElasticity
         }
 
         DataOutFaces<dim> data_out_face;
-        //FilteredDataOutFaces<dim> data_out_face;
         std::vector<DataComponentInterpretation::DataComponentInterpretation>
           face_comp_type(dim,
                          DataComponentInterpretation::component_is_part_of_vector);
@@ -4699,7 +4649,11 @@ namespace NonLinearPoroViscoElasticity
             for (unsigned int d=0; d<(solution_p_vector.size()); ++d)
                 solution_vector[solution_u_vector.size()+d] = solution_p_vector[d];
 
-            Functions::FEFieldFunction<dim,DoFHandler<dim>,Vector<double>>
+#if DEAL_II_VERSION_GTE(9, 4, 0)
+            Functions::FEFieldFunction<dim, Vector<double>>
+#else
+            Functions::FEFieldFunction<dim, DoFHandler<dim>, Vector<double>>
+#endif
             find_solution(dof_handler_ref, solution_vector);
 
             for (unsigned int p=0; p<tracked_vertices_IN.size(); ++p)
@@ -4949,7 +4903,13 @@ namespace NonLinearPoroViscoElasticity
                                      0.5);
 
             const double rot_angle = 3.0*numbers::PI/2.0;
-            GridTools::rotate( rot_angle, 1, this->triangulation);
+#if DEAL_II_VERSION_GTE(9, 4, 0)
+            Tensor<1, dim> rotation_axis;
+            rotation_axis[1] = 1.0;
+            GridTools::rotate(rotation_axis, rot_angle, this->triangulation);
+#else
+            GridTools::rotate(rot_angle, 1, this->triangulation);
+#endif
 
             this->triangulation.reset_manifold(0);
             static const CylindricalManifold<dim> manifold_description_3d(2);
@@ -5575,11 +5535,13 @@ namespace NonLinearPoroViscoElasticity
               for (unsigned int node = 0; node < GeometryInfo<dim>::vertices_per_cell; ++node)
               {
                   if (  (abs(cell->vertex(node)[2]-fix_node[2]) < (1e-6 * this->parameters.scale))
-                    &&  (abs(cell->vertex(node)[0]-fix_node[0]) < (1e-6 * this->parameters.scale)))
+                    &&  (abs(cell->vertex(node)[0]-fix_node[0]) < (1e-6 * this->parameters.scale))
+                    &&  constraints.can_store_line(cell->vertex_dof_index(node, 0)))
                       constraints.add_line(cell->vertex_dof_index(node, 0));
 
                   if (  (abs(cell->vertex(node)[2]-fix_node[2]) < (1e-6 * this->parameters.scale))
-                    &&  (abs(cell->vertex(node)[1]-fix_node[1]) < (1e-6 * this->parameters.scale)))
+                    &&  (abs(cell->vertex(node)[1]-fix_node[1]) < (1e-6 * this->parameters.scale))
+                    &&  constraints.can_store_line(cell->vertex_dof_index(node, 1)))
                     constraints.add_line(cell->vertex_dof_index(node, 1));
               }
 
