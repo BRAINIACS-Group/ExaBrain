@@ -23,8 +23,10 @@ The reference lumen at each axial station is the time-mean radius of the
 closed physiological beat. Both cases use this profile and a uniform
 2 mm radial thickness, chosen independently as a tissue-domain assumption.
 The outer radius therefore follows the taper. The generator writes a
-faceted annulus. Circumferential and axial refinement resolve its reference
-geometry more closely.
+faceted annulus with positive radial thickness on every ray. The facet
+midpoint thickness is 2 mm times the cosine of half the sector angle.
+Circumferential and axial refinement resolve the reference geometry more
+closely.
 
 The existing mixed Q2/Q1 discretization and visco-Ogden material from the
 branch's amygdala-fit compression-relaxation example define the sample.
@@ -105,7 +107,9 @@ Phase wraps on each input's own period. At each station the wall
 function takes the square root of interpolated area divided by pi,
 subtracts that case's own temporal mean radius, and interpolates the
 result in the axial direction. Displacement is radial in the reference
-coordinate system and is positive outward. A smooth startup envelope
+coordinate system and is positive outward. The taper is represented in
+the mesh and the prescribed motion stays in the transverse plane.
+A smooth startup envelope
 over the first beat starts from rest. Exclude this beat when judging
 periodicity. A smaller ExaBrain time step samples the interpolant more
 finely. The upstream sampling cadence is about 0.01 s.
@@ -147,7 +151,10 @@ pressure observable and 1e-6 for strain. Three consecutive passing
 comparisons establish periodicity for these observables. If the
 criterion fails at the final time, the report states that periodicity
 was not established. These sample averages can hide spatially local
-transients.
+transients. Use the beat-aligned step above for severe production
+monitoring. The severe 0.01 s smoke run puts successive beats on
+different phase grids, and interpolation near pressure extrema can
+dominate the matching-phase error.
 
 To enable a clean early exit, set `ADAVN/Stop file` to `periodic.stop`
 before starting the solver in a fresh run directory. Add
@@ -226,22 +233,26 @@ selects the local MUMPS wrapper when the installed deal.II wrapper lacks
 | medium | 8 × 96 × 50 | 1,033,056 | 0.00315853 | Setup, 8 ranks |
 | large | 16 × 216 × 114 | 10,216,152 | 0.000300443 | Setup, 16 ranks |
 
-The two tiny smoke runs used 12 MPI ranks and one thread per rank.
-Each completed 120 fixed steps and exited successfully. The physiological
-run took 74.79 s wall time for 2.4 s simulated at a 0.02 s step.
-The severe run took 74.55 s wall time for 2.181818 s simulated at a
-0.018181818 s step. Equivalent-phase wall displacements in the two
-unramped beats matched within 4.4e-16 mm. A constant-area run produced
-less than 5e-19 mm wall motion. The executable rejected duplicate CSV
+The two tiny smoke runs at the final 0.01 s step used 12 MPI ranks
+and one thread per rank. The physiological run completed 2.4 simulated
+seconds in 240 steps and 144.33 s wall time. The severe run completed
+2.181818 simulated seconds in 219 steps and 128.05 s wall time, with a
+shorter final step. Both exited successfully after three beats.
+The initial tests at 40 steps per beat took 74.79 s and 74.55 s wall
+time, respectively. Their equivalent-phase wall displacements in the
+two unramped beats matched within 4.4e-16 mm. At the final step size an
+independent reconstruction matched the solver wall diagnostic at
+every solved time within 6.6e-16 mm. A constant-area run produced less
+than 5e-19 mm wall motion. The executable rejected duplicate CSV
 stations and a stale selection marker with explicit errors.
 
 | Beat 3 observable | Physiological min to max | Severe min to max |
 | --- | ---: | ---: |
-| Prescribed lumen displacement at midlength (µm) | −23.18 to +31.63 | −18.02 to +23.02 |
-| Mean radial tissue displacement (µm) | −11.62 to +16.15 | −9.05 to +11.72 |
-| Mean interstitial pressure (Pa gauge) | −3.04 to +1.70 | −2.13 to +1.36 |
-| Mean volumetric strain (`J - 1`) | −3.78e-5 to +4.80e-5 | −2.92e-5 to +3.46e-5 |
-| Minimum local volume ratio | 0.99804 | 0.99856 |
+| Prescribed lumen displacement at midlength (µm) | −23.95 to +32.15 | −18.87 to +23.04 |
+| Mean radial tissue displacement (µm) | −12.00 to +16.41 | −9.48 to +11.73 |
+| Mean interstitial pressure (Pa gauge) | −3.094 to +1.753 | −2.141 to +1.416 |
+| Mean volumetric strain (`J - 1`) | −3.909e-5 to +4.921e-5 | −3.063e-5 to +3.432e-5 |
+| Minimum local volume ratio | 0.99802 | 0.99856 |
 
 The physiological input produces larger beat-three excursions in all
 three tissue observables for this section. These sample responses still
@@ -262,3 +273,27 @@ maximum successive-waveform differences for mean pressure, RMS
 pressure, and mean volumetric strain were 0.00855 Pa, 0.00991 Pa, and
 5.99e-7. The corresponding cycle-mean drifts were 0.00772 Pa, 0.00130 Pa,
 and 5.36e-7.
+
+The repeat at the 0.01 s production step used the same 600 s end
+time and 12 ranks. It also passed at beat 5, then finished beat 6
+at 4.8 s simulated, 480 steps and 283.60 s wall time. Four consecutive
+comparisons passed. At the exit beat the waveform differences and
+cycle-mean drifts were 0.00909 and 0.00820 Pa for mean pressure,
+0.01053 and 0.00129 Pa for RMS pressure, and 6.33e-7 and 5.66e-7 for
+mean volumetric strain. Both runs used monitor-driven termination.
+The elapsed-time limit of 600 s was not reached.
+
+### Time step sensitivity
+
+For physiological beat 2, halving the 0.01 s production step to 0.005 s
+changed the phase-matched waveforms by at most 0.032% of the fine-step
+excursion for mean radial displacement, 0.70% for mean interstitial
+pressure, and 0.16% for mean volumetric strain. These maxima compare the
+piecewise-linear diagnostic waveforms at the union of solved phases. The
+peak-to-peak excursions changed by 0.001%, 0.070%, and 0.26%,
+respectively. This supports 0.01 s for the reported mean quantities.
+RMS pressure and the minimum volume ratio showed between-step waveform
+differences of up to 23% and 28% of their fine-step excursions, despite
+shared-time differences below 0.1%. In particular, the 0.01 s
+diagnostics miss a narrow RMS pressure dip that the finer run samples.
+The periodicity test assesses the sampled response at the selected step.
