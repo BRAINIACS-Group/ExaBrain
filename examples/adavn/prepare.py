@@ -57,10 +57,10 @@ def selection(parameters):
     require(case in (NORMAL, SEVERE) and vessel >= 0, "Invalid ADAVN case or vessel ID")
     require(np.isfinite([start, end, thickness]).all() and 0 < start < end and thickness > 0,
             "Require 0 < start < end and a positive finite wall thickness")
-    require(cells[0] >= 1 and cells[1] >= 4 and cells[2] >= 1, "Invalid mesh cell counts")
+    require(cells[0] >= 1 and cells[1] >= 3 and cells[2] >= 1, "Invalid mesh cell counts")
     require(re.fullmatch(r"[A-Za-z0-9_.-]+\.csv", forcing)
             and re.fullmatch(r"[A-Za-z0-9_.-]+\.inp", mesh)
-            and forcing not in ("reference_radius.csv",),
+            and forcing != "reference_radius.csv",
             "Use distinct forcing CSV and mesh INP basenames")
     return case, vessel, start, end, thickness, *cells, mesh, forcing
 
