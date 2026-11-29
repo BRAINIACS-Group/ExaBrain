@@ -103,6 +103,8 @@
 #include <deal.II/physics/elasticity/kinematics.h>
 #include <deal.II/physics/elasticity/standard_tensors.h>
 
+#include <Amesos_config.h>
+
 #include <iostream>
 #include <fstream>
 #include <memory>
@@ -2516,12 +2518,12 @@ namespace NonLinearPoroViscoElasticity
 
         if (apply_dirichlet_bc)
         {
-          constraints.clear();
+          constraints.reinit(locally_owned_dofs, locally_relevant_dofs);
           make_dirichlet_constraints(constraints);
         }
         else
         {
-          for (unsigned int i=0; i<dof_handler_ref.n_dofs(); ++i)
+          for (const auto i : locally_relevant_dofs)
             if (constraints.is_inhomogeneously_constrained(i) == true)
               constraints.set_inhomogeneity(i,0.0);
         }
@@ -2659,7 +2661,7 @@ namespace NonLinearPoroViscoElasticity
         TrilinosWrappers::BlockSparsityPattern bsp (locally_owned_partitioning,
                                                     mpi_communicator);
 
-        hanging_node_constraints.clear();
+        hanging_node_constraints.reinit(locally_owned_dofs, locally_relevant_dofs);
         DoFTools::make_hanging_node_constraints(dof_handler_ref,hanging_node_constraints);
         hanging_node_constraints.close();
 
@@ -3407,7 +3409,11 @@ namespace NonLinearPoroViscoElasticity
            SolverControl solver_control (tangent_matrix_nb.m(),					// (maximum number of iterations, tolerance)
                                          1.0e-6 * system_rhs_nb.l2_norm());
            TrilinosWrappers::SolverDirect::AdditionalData additional_data;		// select solver type
-           additional_data.solver_type = "Amesos_Superludist";						// default: Amesos_Klu
+#if defined(HAVE_AMESOS_MUMPS) && !defined(HAVE_AMESOS_SUPERLUDIST)
+           additional_data.solver_type = "Amesos_Mumps";
+#else
+           additional_data.solver_type = "Amesos_Superludist";
+#endif
            TrilinosWrappers::SolverDirect solver (solver_control, additional_data);
 
            double start = MPI_Wtime();
@@ -5511,11 +5517,13 @@ namespace NonLinearPoroViscoElasticity
               for (unsigned int node = 0; node < GeometryInfo<dim>::vertices_per_cell; ++node)
               {
                   if (  (abs(cell->vertex(node)[2]-fix_node[2]) < (1e-6 * this->parameters.scale))
-                    &&  (abs(cell->vertex(node)[0]-fix_node[0]) < (1e-6 * this->parameters.scale)))
+                    &&  (abs(cell->vertex(node)[0]-fix_node[0]) < (1e-6 * this->parameters.scale))
+                    &&  constraints.can_store_line(cell->vertex_dof_index(node, 0)))
                       constraints.add_line(cell->vertex_dof_index(node, 0));
 
                   if (  (abs(cell->vertex(node)[2]-fix_node[2]) < (1e-6 * this->parameters.scale))
-                    &&  (abs(cell->vertex(node)[1]-fix_node[1]) < (1e-6 * this->parameters.scale)))
+                    &&  (abs(cell->vertex(node)[1]-fix_node[1]) < (1e-6 * this->parameters.scale))
+                    &&  constraints.can_store_line(cell->vertex_dof_index(node, 1)))
                     constraints.add_line(cell->vertex_dof_index(node, 1));
               }
 
