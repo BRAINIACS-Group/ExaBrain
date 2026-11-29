@@ -2560,12 +2560,12 @@ namespace NonLinearPoroViscoElasticity
         //hanging_node_constraints.close();
 
         // Count the number of DoFs in each block
-        // dofs_per_block.clear();
-        // dofs_per_block.resize(n_blocks);
-        // DoFTools::count_dofs_per_block(dof_handler_ref, dofs_per_block, block_component);
-
-        dofs_per_block =
-        DoFTools::count_dofs_per_fe_block(dof_handler_ref, block_component);
+#if DEAL_II_VERSION_GTE(9, 2, 0)
+        dofs_per_block = DoFTools::count_dofs_per_fe_block(dof_handler_ref, block_component);
+#else
+        dofs_per_block.assign(n_blocks, 0);
+        DoFTools::count_dofs_per_block(dof_handler_ref, dofs_per_block, block_component);
+#endif
         
         // Setup the sparsity pattern and tangent matrix
         all_locally_owned_dofs = DoFTools::locally_owned_dofs_per_subdomain (dof_handler_ref);
