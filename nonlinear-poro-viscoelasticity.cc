@@ -37,8 +37,8 @@
 // related ones. They have been discussed in detail in previous tutorial
 // programs, so you need only refer to past tutorials for details.
 
+#include <deal.II/base/config.h>
 #include <deal.II/base/function.h>
-#include <deal.II/base/function_lib.h>
 #include <deal.II/base/parameter_handler.h>
 #include <deal.II/base/point.h>
 #include <deal.II/base/quadrature_lib.h>
@@ -103,7 +103,9 @@
 #include <deal.II/physics/elasticity/kinematics.h>
 #include <deal.II/physics/elasticity/standard_tensors.h>
 
-#include <Amesos_config.h>
+#if DEAL_II_VERSION_GTE(9, 7, 0)
+#  include <Amesos_config.h>
+#endif
 
 #include <iostream>
 #include <fstream>
@@ -2518,14 +2520,18 @@ namespace NonLinearPoroViscoElasticity
 
         if (apply_dirichlet_bc)
         {
+#if DEAL_II_VERSION_GTE(9, 6, 0)
           constraints.reinit(locally_owned_dofs, locally_relevant_dofs);
+#else
+          constraints.clear();
+#endif
           make_dirichlet_constraints(constraints);
         }
         else
         {
-          for (const auto i : locally_relevant_dofs)
-            if (constraints.is_inhomogeneously_constrained(i) == true)
-              constraints.set_inhomogeneity(i,0.0);
+          for (const auto &line : constraints.get_lines())
+            if (line.inhomogeneity != 0.0)
+              constraints.set_inhomogeneity(line.index, 0.0);
         }
 
         constraints.close();
@@ -2661,7 +2667,11 @@ namespace NonLinearPoroViscoElasticity
         TrilinosWrappers::BlockSparsityPattern bsp (locally_owned_partitioning,
                                                     mpi_communicator);
 
+#if DEAL_II_VERSION_GTE(9, 6, 0)
         hanging_node_constraints.reinit(locally_owned_dofs, locally_relevant_dofs);
+#else
+        hanging_node_constraints.clear();
+#endif
         DoFTools::make_hanging_node_constraints(dof_handler_ref,hanging_node_constraints);
         hanging_node_constraints.close();
 
@@ -3409,7 +3419,7 @@ namespace NonLinearPoroViscoElasticity
            SolverControl solver_control (tangent_matrix_nb.m(),					// (maximum number of iterations, tolerance)
                                          1.0e-6 * system_rhs_nb.l2_norm());
            TrilinosWrappers::SolverDirect::AdditionalData additional_data;		// select solver type
-#if defined(HAVE_AMESOS_MUMPS) && !defined(HAVE_AMESOS_SUPERLUDIST)
+#if DEAL_II_VERSION_GTE(9, 7, 0) && defined(HAVE_AMESOS_MUMPS) && !defined(HAVE_AMESOS_SUPERLUDIST)
            additional_data.solver_type = "Amesos_Mumps";
 #else
            additional_data.solver_type = "Amesos_Superludist";
@@ -4639,7 +4649,11 @@ namespace NonLinearPoroViscoElasticity
             for (unsigned int d=0; d<(solution_p_vector.size()); ++d)
                 solution_vector[solution_u_vector.size()+d] = solution_p_vector[d];
 
+#if DEAL_II_VERSION_GTE(9, 4, 0)
             Functions::FEFieldFunction<dim, Vector<double>>
+#else
+            Functions::FEFieldFunction<dim, DoFHandler<dim>, Vector<double>>
+#endif
             find_solution(dof_handler_ref, solution_vector);
 
             for (unsigned int p=0; p<tracked_vertices_IN.size(); ++p)
@@ -4889,9 +4903,13 @@ namespace NonLinearPoroViscoElasticity
                                      0.5);
 
             const double rot_angle = 3.0*numbers::PI/2.0;
+#if DEAL_II_VERSION_GTE(9, 4, 0)
             Tensor<1, dim> rotation_axis;
             rotation_axis[1] = 1.0;
             GridTools::rotate(rotation_axis, rot_angle, this->triangulation);
+#else
+            GridTools::rotate(rot_angle, 1, this->triangulation);
+#endif
 
             this->triangulation.reset_manifold(0);
             static const CylindricalManifold<dim> manifold_description_3d(2);
