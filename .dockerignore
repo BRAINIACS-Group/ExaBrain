@@ -1,0 +1,7 @@
+**
+!Dockerfile
+!CMakeLists.txt
+!nonlinear-poro-viscoelasticity.cc
+!docker/
+!docker/smoke.prm
+!docker/smoke-test.sh

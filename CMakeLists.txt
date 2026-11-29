@@ -2,6 +2,8 @@
 #  CMake script for the nonlinear-poro-viscoelasticity problem
 ##
 
+CMAKE_MINIMUM_REQUIRED(VERSION 3.16)
+
 # Set the name of the project and target:
 SET(TARGET "nonlinear-poro-viscoelasticity")
 
@@ -21,7 +23,6 @@ SET(TARGET_SRC
 
 # Usually, you will not need to modify anything beyond this point...
 #Search for required deal.II version
-CMAKE_MINIMUM_REQUIRED(VERSION 2.8.8)
 
 FIND_PACKAGE(deal.II 9.1 QUIET
   HINTS ${deal.II_DIR} ${DEAL_II_DIR} ../ ../../ $ENV{DEAL_II_DIR}
@@ -50,6 +51,16 @@ ENDIF()
 
 DEAL_II_INITIALIZE_CACHED_VARIABLES()
 
-SET (CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=native")
-PROJECT(${TARGET})
+PROJECT(${TARGET} LANGUAGES CXX)
+OPTION(EXABRAIN_NATIVE_ARCH "Optimize for the build host CPU" ON)
 DEAL_II_INVOKE_AUTOPILOT()
+
+IF(EXABRAIN_NATIVE_ARCH AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  TARGET_COMPILE_OPTIONS(${TARGET} PRIVATE -march=native)
+ENDIF()
+
+INCLUDE(GNUInstallDirs)
+SET_TARGET_PROPERTIES(${TARGET} PROPERTIES DEBUG_POSTFIX "_debug")
+INSTALL(TARGETS ${TARGET} RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+INSTALL(PROGRAMS docker/smoke-test.sh DESTINATION "${CMAKE_INSTALL_DATADIR}/exabrain")
+INSTALL(FILES docker/smoke.prm DESTINATION "${CMAKE_INSTALL_DATADIR}/exabrain")
