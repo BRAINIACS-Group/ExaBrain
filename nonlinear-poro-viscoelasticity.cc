@@ -2419,6 +2419,12 @@ namespace NonLinearPoroViscoElasticity
       }
     }
 
+// Nicht konvergierter Zeitschritt: wird in run_impl abgefangen und mit kleinerem dt wiederholt.
+struct StepFailed : public std::runtime_error
+{
+  explicit StepFailed(const std::string &msg) : std::runtime_error(msg) {}
+};
+
 // @sect3{Time class}
 // A simple class to store time data.
 // For simplicity we assume a constant time step size.
@@ -2436,6 +2442,9 @@ namespace NonLinearPoroViscoElasticity
           virtual unsigned int get_timestep() const = 0;
           
           virtual void increment_time (double det_F_min=1) = 0;
+
+          // Rueckschritt: aktuellen Zeitschritt mit kleinerem dt wiederholen; false, wenn nicht moeglich
+          virtual bool cut_step() { return false; }
 
           virtual ~Time() = default;
         
@@ -2530,7 +2539,10 @@ namespace NonLinearPoroViscoElasticity
             delta_t(delta_t),
 			dt(delta_t),
 			dt_old(delta_t),
-			cycle_time(1.0)
+			cycle_time(1.0),
+			dt_free(delta_t),
+			dt_min(delta_t/64.0),
+			dt_growth(1.5)
           {}
 
           virtual ~TimeFixed()
@@ -2578,12 +2590,20 @@ namespace NonLinearPoroViscoElasticity
           void increment_time (double det_F_min) override
           {
             if (true) {
-              if (time_current < time_end_load)
-                dt = delta_t;
-              else if (time_current >= 3*time_end_load)
-                dt = 12*delta_t;
-              else if (time_current >= time_end_load)
-                dt = 4*delta_t;
+              // Ziel-dt nach Lastphase; Wachstum hoechstens um dt_growth je Schritt
+              // (sanfter Uebergang nach der Rampe und nach einem Rueckschritt)
+              double dt_target = delta_t;
+              if (time_current >= 3*time_end_load - 1e-10)
+                dt_target = 12*delta_t;
+              else if (time_current >= time_end_load - 1e-10)
+                dt_target = 4*delta_t;
+              dt_free = std::min(dt_target, dt_growth * dt_free);
+              dt = dt_free;
+              // Rampenende und Endzeit genau treffen (die Last wird als Zuwachs aufgebracht)
+              if (time_current < time_end_load - 1e-10 && time_current + dt > time_end_load)
+                dt = time_end_load - time_current;
+              if (time_current + dt > time_end)
+                dt = std::max(time_end - time_current, 1e-8);
             } //remove
             else if (false) {
               if (time_current < time_end_load)
@@ -2662,6 +2682,20 @@ namespace NonLinearPoroViscoElasticity
               ++timestep;
           }
 
+          // Zeitschritt-Rueckschritt: aktuellen Schritt mit halbem dt wiederholen
+          bool cut_step() override
+          {
+            if (dt <= dt_min * (1.0 + 1e-12))
+              return false;
+            time_current -= dt;
+            dt *= 0.5;
+            const double multiplier = std::pow(10.0, 8);
+            dt = std::ceil(dt * multiplier) / multiplier;
+            dt_free = dt;
+            time_current += dt;
+            return true;
+          }
+
         private:
           unsigned int timestep;
           double time_current;
@@ -2671,6 +2705,9 @@ namespace NonLinearPoroViscoElasticity
           double dt;
           double dt_old;
           double cycle_time;
+          double dt_free;    // dt ohne Klemmung an Rampenende/Endzeit (Basis fuer das Wachstum)
+          double dt_min;     // kleinster erlaubter Zeitschritt beim Rueckschritt
+          double dt_growth;  // maximaler Wachstumsfaktor je Schritt
     };
 
 
@@ -5181,7 +5218,32 @@ Tensor<1, dim, T> get_beta_mode_1_all(const Tensor<1, dim, T> &lambda_iso) const
               this->pcout << "J_min_change = " << det_F_min << std::endl;
               //std::cout << "J = " << det_F_min_mpi << std::endl;
               //Solve the non-linear system using a Newton-Raphson scheme
-              solve_nonlinear_timestep(solution_delta);
+              // Bei Fehlschlag Schritt mit halbem dt wiederholen (Zeitschritt-Rueckschritt).
+              // Interne Variablen starten bei jeder Auswertung vom konvergierten Stand,
+              // daher genuegt es, den Loesungszuwachs zu verwerfen.
+              while (true)
+              {
+                try
+                {
+                  solve_nonlinear_timestep(solution_delta);
+                  break;
+                }
+                catch (const StepFailed &e)
+                {
+                  pcout << "\n[CUTBACK] " << e.what() << " bei t = " << time->get_current() << " s";
+                  outfile << "\n[CUTBACK] " << e.what() << " bei t = " << time->get_current() << " s";
+                }
+                catch (const SolverControl::NoConvergence &)
+                {
+                  pcout << "\n[CUTBACK] lineares Loesen nicht konvergiert bei t = " << time->get_current() << " s";
+                  outfile << "\n[CUTBACK] lineares Loesen nicht konvergiert bei t = " << time->get_current() << " s";
+                }
+                AssertThrow(time->cut_step(),
+                            ExcMessage("Zeitschritt-Rueckschritt: minimaler Zeitschritt erreicht, Abbruch."));
+                pcout << " -> neu mit dt = " << time->get_delta_t() << " s, t = " << time->get_current() << " s" << std::endl;
+                outfile << " -> neu mit dt = " << time->get_delta_t() << " s, t = " << time->get_current() << " s" << std::endl;
+                solution_delta = 0.0;
+              }
 
               //Add the computed solution increment to total solution
               solution_n += solution_delta;
@@ -5910,6 +5972,11 @@ Tensor<1, dim, T> get_beta_mode_1_all(const Tensor<1, dim, T> &lambda_iso) const
             << "  " << error_update_norm.p_fluid
             << "  " << std::endl;
 
+            // Divergenz frueh erkennen (Normen sind global, also auf allen Ranks gleich)
+            if (!std::isfinite(error_residual_norm.norm) || !std::isfinite(error_update_norm.norm)
+                || (newton_iteration > 0 && error_residual_norm.norm > 10.0))
+              throw StepFailed("Newton divergiert");
+
             // Update
             solution_delta_OUT += newton_update;
             newton_update = 0.0;
@@ -5917,7 +5984,9 @@ Tensor<1, dim, T> get_beta_mode_1_all(const Tensor<1, dim, T> &lambda_iso) const
           }
         
         //If maximum allowed number of iterations for Newton algorithm are reached, print non-convergence message and abort program
-        AssertThrow (newton_iteration < parameters.max_iterations_NR, ExcMessage("No convergence in nonlinear solver!"));
+        //Keine Konvergenz: Zeitschritt mit kleinerem dt wiederholen (siehe run_impl)
+        if (newton_iteration >= parameters.max_iterations_NR)
+          throw StepFailed("Newton: maximale Iterationszahl erreicht");
     }
 
     //Prints the header for convergence info on console
@@ -6152,8 +6221,18 @@ const std::ptrdiff_t n_cells = static_cast<std::ptrdiff_t>(local_cells.size());
     }
 }
 
+// Nicht sofort werfen: die anderen Ranks warten sonst in compress() (kollektiv).
+const int local_cell_failure = first_exception ? 1 : 0;
 if (first_exception)
-  std::rethrow_exception(first_exception);
+  {
+    try { std::rethrow_exception(first_exception); }
+    catch (const std::exception &e) {
+      std::string msg(e.what());
+      const auto pos = msg.find("Additional information:");
+      std::cerr << "[Rank " << this_mpi_process << "] Zellfehler: "
+                << (pos != std::string::npos ? msg.substr(pos, 160) : msg.substr(0, 160)) << std::endl;
+    }
+  }
         // =====================================================================
 
         
@@ -6167,6 +6246,11 @@ if (first_exception)
         for (const auto i : locally_owned_dofs)
           system_rhs(i) = system_rhs_nb(i);
         system_rhs.compress(VectorOperation::insert);
+
+        // Fehler in einer Zelle (z. B. lokales Newton) gemeinsam auf allen Ranks melden,
+        // damit die Zeitschleife den Schritt mit kleinerem dt wiederholen kann.
+        if (Utilities::MPI::max(local_cell_failure, mpi_communicator) > 0)
+          throw StepFailed("Materialauswertung in der Assemblierung fehlgeschlagen");
 
         if (std::getenv("ASM_CHECKSUMS") != nullptr)
           print_assembly_checksums();
