@@ -281,3 +281,8 @@ Most useful columns in `data-for-gnuplot.sol`:
 | `Nonlinear solver` → `Linear solver` | `MumpsDirect` (robust, default in the test files) or `BLRNewt` (faster: low-rank MUMPS as preconditioner for FGMRES) |
 | `Time` → `End time`, `End load time`, `Time step size` | time stepping for the ramp + hold case (ignored if a load-path CSV gives the time steps) |
 | `Output parameters` → `Output files` | `none`, `solution`, `bcs`, `all` |
+
+## ADAVN-driven tissue cylinder
+
+For periodic lumen motion from the calibrated full ADAVN v3 histories,
+see the [ADAVN example](examples/adavn/README.md).

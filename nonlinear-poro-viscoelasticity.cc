@@ -42,6 +42,7 @@
 #include "node_nd_ordering.h"
 #include "mem_probe.h"
 #include "diag_gap.h"
+#include "adavn.h"
 
 #define SACADO_ENABLE_NEW_DESIGN 0
 #define SACADO_VIEW_CUDA 0
@@ -140,6 +141,8 @@
 #include <omp.h>
 #include <sstream>
 #include <cstdlib>
+#include <limits>
+#include <type_traits>
 
 //EFI
 #include <vector>
@@ -1529,6 +1532,19 @@ namespace NonLinearPoroViscoElasticity
 {
     using namespace dealii;
 
+    // The cluster deal.II exposes MUMPS integer controls but lacks get_cntl().
+    template <typename Solver, typename = void>
+    struct BlrSolverType
+    {
+      using type = MumpsReuse;
+    };
+
+    template <typename Solver>
+    struct BlrSolverType<Solver, std::void_t<decltype(std::declval<Solver &>().get_cntl())>>
+    {
+      using type = Solver;
+    };
+
 // @sect3{Run-time parameters}
 //
 // Set up a ParameterHandler object to read in the parameter choices at run-time
@@ -2257,6 +2273,7 @@ namespace NonLinearPoroViscoElasticity
                              public Time,
                              public OutputParam
       {
+        ADAVN::Parameters adavn;
         AllParameters(const std::string &input_file);
 
         static void
@@ -2283,6 +2300,7 @@ namespace NonLinearPoroViscoElasticity
         NonlinearSolver::declare_parameters(prm);
         Time::declare_parameters(prm);
         OutputParam::declare_parameters(prm);
+        ADAVN::Parameters::declare_parameters(prm);
       }
 
       void AllParameters::parse_parameters(ParameterHandler &prm)
@@ -2294,6 +2312,7 @@ namespace NonLinearPoroViscoElasticity
         NonlinearSolver::parse_parameters(prm);
         Time::parse_parameters(prm);
         OutputParam::parse_parameters(prm);
+        adavn.parse_parameters(prm);
       }
     }
 
@@ -2399,7 +2418,8 @@ namespace NonLinearPoroViscoElasticity
         public:
           TimeFixed (const double time_end,
                      const double time_end_load,
-                     double delta_t)
+                     double delta_t,
+                     const bool strict_fixed_step = false)
             :
             timestep(0),
             time_current(0.0),
@@ -2408,7 +2428,8 @@ namespace NonLinearPoroViscoElasticity
             delta_t(delta_t),
 			dt(delta_t),
 			dt_old(delta_t),
-			cycle_time(1.0)
+			cycle_time(1.0),
+            strict_fixed_step(strict_fixed_step)
           {}
 
           virtual ~TimeFixed()
@@ -2455,6 +2476,16 @@ namespace NonLinearPoroViscoElasticity
           }
           void increment_time (double det_F_min) override
           {
+            if (strict_fixed_step)
+              {
+                ++timestep;
+                const double next_time = timestep * delta_t;
+                const double tolerance = 8.0 * std::numeric_limits<double>::epsilon() * time_end;
+                const double target = next_time >= time_end - tolerance ? time_end : next_time;
+                dt = target - time_current;
+                time_current = target;
+                return;
+              }
             if (true) {
               if (time_current < time_end_load)
                 dt = delta_t;
@@ -2549,6 +2580,7 @@ namespace NonLinearPoroViscoElasticity
           double dt;
           double dt_old;
           double cycle_time;
+          const bool strict_fixed_step;
     };
 
 
@@ -4648,6 +4680,8 @@ Tensor<1, dim, T> get_beta_mode_1_all(const Tensor<1, dim, T> &lambda_iso) const
             void output_bcs_to_vtu(const unsigned int timestep,
                                    const double current_time,
                                    const TrilinosWrappers::MPI::BlockVector &solution) const;
+            virtual void write_adavn_diagnostics(std::ostream &) const {}
+            virtual bool adavn_stop_requested() const { return false; }
             void output_results_to_plot(const unsigned int timestep,
                                         const double current_time,
                                         const TrilinosWrappers::MPI::BlockVector &solution,
@@ -4911,7 +4945,19 @@ Tensor<1, dim, T> get_beta_mode_1_all(const Tensor<1, dim, T> &lambda_iso) const
          Assert(dim==3, ExcMessage("This problem only works in 3 space dimensions."));
          determine_component_extractors();
 
-         if (parameters.input_file.empty())
+         if (parameters.adavn.enabled)
+         {
+             AssertThrow(std::isfinite(parameters.end_time) &&
+                         (parameters.adavn.setup_only || parameters.end_time > 0) &&
+                         std::isfinite(parameters.delta_t) &&
+                         parameters.end_time / parameters.delta_t <
+                           std::numeric_limits<unsigned int>::max() &&
+                         parameters.timestep_output > 0,
+                         ExcMessage("Invalid end time, time step size, or output interval for ADAVN."));
+             this->time = std::make_shared<TimeFixed>(parameters.end_time, 0.0,
+                                                       parameters.delta_t, true);
+         }
+         else if (parameters.input_file.empty())
          {
         	 this->time = std::make_shared<TimeFixed>(parameters.end_time, parameters.end_load_time, parameters.delta_t);
          }
@@ -4963,20 +5009,56 @@ Tensor<1, dim, T> get_beta_mode_1_all(const Tensor<1, dim, T> &lambda_iso) const
           //Generate mesh
           make_grid();
 
+          if (parameters.adavn.enabled && parameters.adavn.setup_only)
+            {
+              dof_handler_ref.distribute_dofs(fe);
+              const auto print_setup = [&](std::ostream &out)
+              {
+                out << "ADAVN setup only: " << triangulation.n_global_active_cells()
+                    << " cells, " << dof_handler_ref.n_dofs() << " total DoFs.\n";
+              };
+              if (this_mpi_process == 0)
+                {
+                  print_setup(std::cout);
+                  print_setup(outfile);
+                }
+              return;
+            }
+
           //Assign DOFs and create the stiffness and right-hand-side force vector
           system_setup(solution_delta);
           compute_singular_edge_distance();
           //initialize();
           //Define points for post-processing
           std::vector<Point<dim> > tracked_vertices (2);
-          define_tracked_vertices(tracked_vertices);
+          if (!parameters.adavn.enabled)
+            define_tracked_vertices(tracked_vertices);
           std::vector<Point<dim>> reaction_force;
 
           if (this_mpi_process == 0)
           {
-              pointfile.open(parameters.output_directory+"/data-for-gnuplot.sol");
-              print_plot_file_header(tracked_vertices, pointfile);
+              if (parameters.adavn.enabled)
+                {
+                  pointfile.open(parameters.output_directory + "/adavn-diagnostics.csv");
+                  AssertThrow(pointfile.is_open(), ExcMessage("Cannot open ADAVN diagnostics output."));
+                  pointfile << "time_s,wall_displacement_mm,mean_radial_displacement_mm,"
+                            << "mean_pressure_pa,rms_pressure_pa,mean_volume_strain,min_volume_ratio\n";
+                }
+              else
+                {
+                  pointfile.open(parameters.output_directory+"/data-for-gnuplot.sol");
+                  print_plot_file_header(tracked_vertices, pointfile);
+                }
           }
+
+          const auto write_diagnostics = [&]()
+          {
+            if (parameters.adavn.enabled)
+              write_adavn_diagnostics(pointfile);
+            else
+              output_results_to_plot(time->get_timestep(), time->get_current(),
+                                     solution_n, tracked_vertices, pointfile);
+          };
 
           //Print results to output file
           if (parameters.outfiles_requested == "all")
@@ -5005,11 +5087,7 @@ Tensor<1, dim, T> get_beta_mode_1_all(const Tensor<1, dim, T> &lambda_iso) const
                                   solution_n           );
           }
 
-          output_results_to_plot(time->get_timestep(),
-                                 time->get_current(),
-                                 solution_n,
-                                 tracked_vertices,
-                                 pointfile);
+          write_diagnostics();
 
           //Increment time step (=load step)
           //NOTE: In solving the quasi-static problem, the time becomes a loading parameter,
@@ -5085,11 +5163,10 @@ Tensor<1, dim, T> get_beta_mode_1_all(const Tensor<1, dim, T> &lambda_iso) const
                 }
               }
 
-              output_results_to_plot(time->get_timestep(),
-                                     time->get_current(),
-                                     solution_n,
-                                     tracked_vertices,
-                                     pointfile);
+              write_diagnostics();
+              if (parameters.adavn.enabled &&
+                  (time->get_current() == time->get_end() || adavn_stop_requested()))
+                break;
 
               MemProbe::report("end_time_step", mpi_communicator);
 
@@ -6660,12 +6737,13 @@ lap(PhaseProbe::RESIDUAL);
             direct_solver_mumps.initialize(tangent_matrix_nb);
             direct_solver_mumps.vmult(newton_update_nb, system_rhs_nb);                               // segfault in here on Apple Silicon
         } else if (this->parameters.lin_solver == "BLRGmres") {
-            SparseDirectMUMPS::AdditionalData data_mumps;
+            using BlrSolver = typename BlrSolverType<SparseDirectMUMPS>::type;
+            BlrSolver::AdditionalData data_mumps;
             data_mumps.blr_factorization = true;
             data_mumps.output_details = true;
             data_mumps.blr.lowrank_threshold = 1e-4;                                                  // default = 1e-8
             data_mumps.blr.blr_ucfs = true;                                                           // use UCFs
-            SparseDirectMUMPS direct_solver_mumps(data_mumps, mpi_communicator);
+            BlrSolver direct_solver_mumps(data_mumps, mpi_communicator);
 
             int *BLRicntl = direct_solver_mumps.get_icntl();
             double *BLRcntl = direct_solver_mumps.get_cntl();
@@ -14053,6 +14131,219 @@ lap(PhaseProbe::RESIDUAL);
             return displ_incr;
             };
     };
+
+    class AdavnCylinder final : public Solid<3>
+    {
+    public:
+      explicit AdavnCylinder(const Parameters::AllParameters &parameters)
+        : Solid<3>(parameters)
+        , motion(checked_forcing_path(parameters))
+      {
+        pcout << "ADAVN forcing period (s): " << std::setprecision(16)
+              << motion.period() << std::endl;
+      }
+
+    private:
+      static std::string input_path(const Parameters::AllParameters &parameters,
+                                    const std::string &filename)
+      {
+        if (parameters.input_directory.empty() || filename.front() == '/')
+          return filename;
+        return parameters.input_directory + "/" + filename;
+      }
+
+      static std::string checked_forcing_path(const Parameters::AllParameters &parameters)
+      {
+        const std::string path = input_path(parameters, parameters.adavn.forcing_file);
+        parameters.adavn.check_prepared_selection(path);
+        return path;
+      }
+
+      void make_grid() override
+      {
+        const auto path = input_path(parameters, parameters.adavn.mesh_file);
+        std::ifstream mesh(path);
+        AssertThrow(mesh.is_open(), ExcMessage("Cannot open ADAVN mesh " + path));
+        GridIn<3> grid;
+        grid.attach_triangulation(triangulation);
+        grid.read_ucd(mesh);
+
+        const double length = motion.length_mm();
+        const double expected_length = 1000.0 * (parameters.adavn.end_m -
+                                                parameters.adavn.start_m);
+        const double tolerance = 1.0e-10 * std::max(1.0, length);
+        AssertThrow(std::abs(length - expected_length) <= tolerance,
+                    ExcMessage("ADAVN forcing length differs from the selected interval."));
+
+        const QGauss<3> quadrature(2);
+        const FE_Q<3> check_fe(1);
+        FEValues<3> geometric_values(mapping, check_fe, quadrature, update_jacobians);
+        unsigned int faces[3] = {};
+        double z_min = std::numeric_limits<double>::infinity();
+        double z_max = -std::numeric_limits<double>::infinity();
+        double min_jacobian = std::numeric_limits<double>::infinity();
+        for (const auto &cell : triangulation.active_cell_iterators())
+          if (cell->is_locally_owned())
+            {
+              geometric_values.reinit(cell);
+              for (unsigned int q = 0; q < quadrature.size(); ++q)
+                min_jacobian = std::min(min_jacobian,
+                                       geometric_values.jacobian(q).determinant());
+              for (const auto vertex : cell->vertex_indices())
+                {
+                  const double z = cell->vertex(vertex)[2];
+                  z_min = std::min(z_min, z);
+                  z_max = std::max(z_max, z);
+                }
+              for (const auto &face : cell->face_iterators())
+                if (face->at_boundary())
+                  {
+                    const auto id = face->boundary_id();
+                    AssertThrow(id == ADAVN::lumen || id == ADAVN::outer || id == ADAVN::ends,
+                                ExcMessage("Unexpected ADAVN mesh boundary ID."));
+                    ++faces[id - 1];
+                  }
+            }
+
+        min_jacobian = Utilities::MPI::min(min_jacobian, mpi_communicator);
+        z_min = Utilities::MPI::min(z_min, mpi_communicator);
+        z_max = Utilities::MPI::max(z_max, mpi_communicator);
+        unsigned int face_totals[3];
+        Utilities::MPI::sum(faces, mpi_communicator, face_totals);
+        const auto &selection = parameters.adavn;
+        const auto lateral_faces = selection.axial_cells * selection.circumferential_cells;
+        const auto end_faces = 2 * selection.radial_cells * selection.circumferential_cells;
+        AssertThrow(min_jacobian > 0.0 && std::abs(z_min) <= tolerance &&
+                      std::abs(z_max - length) <= tolerance &&
+                      face_totals[0] == lateral_faces && face_totals[1] == lateral_faces &&
+                      face_totals[2] == end_faces &&
+                      triangulation.n_global_active_cells() ==
+                        lateral_faces * selection.radial_cells,
+                    ExcMessage("ADAVN mesh has an invalid Jacobian, axial extent, or face/cell count."));
+        pcout << "ADAVN minimum reference mesh Jacobian (mm^3): "
+              << min_jacobian << std::endl;
+      }
+
+      void make_dirichlet_constraints(AffineConstraints<double> &c) override
+      {
+        motion.set_step(std::max(0.0, time->get_current() - time->get_delta_t()),
+                        time->get_current());
+        VectorTools::interpolate_boundary_values(mapping, dof_handler_ref, ADAVN::lumen,
+          motion, c, fe.component_mask(x_displacement) | fe.component_mask(y_displacement));
+        const Functions::ZeroFunction<3> zero(n_components);
+        VectorTools::interpolate_boundary_values(mapping, dof_handler_ref, ADAVN::ends,
+          zero, c, fe.component_mask(z_displacement));
+        VectorTools::interpolate_boundary_values(mapping, dof_handler_ref, ADAVN::outer,
+          zero, c, fe.component_mask(pressure));
+      }
+
+      Tensor<1,3> get_neumann_traction(const types::boundary_id &, const Point<3> &,
+                                      const Tensor<1,3> &) const override
+      {
+        return {};
+      }
+
+      double get_prescribed_fluid_flow(const types::boundary_id &,
+                                       const Point<3> &) const override
+      {
+        return 0.0;
+      }
+
+      types::boundary_id get_reaction_boundary_id_for_output() const override
+      {
+        return ADAVN::lumen;
+      }
+
+      std::pair<types::boundary_id, types::boundary_id>
+      get_drained_boundary_id_for_output() const override
+      {
+        return {ADAVN::outer, ADAVN::outer};
+      }
+
+      // The ADAVN run uses integral diagnostics instead of the legacy tracked points.
+      void define_tracked_vertices(std::vector<Point<3>> &) override {}
+      std::vector<double> get_dirichlet_load(const types::boundary_id &,
+                                             const int &) const override
+      {
+        return std::vector<double>(3, 0.0);
+      }
+
+      void write_adavn_diagnostics(std::ostream &output) const override
+      {
+        TrilinosWrappers::MPI::BlockVector ghosted(locally_owned_partitioning,
+                                                  locally_relevant_partitioning,
+                                                  mpi_communicator, false);
+        ghosted = solution_n;
+        FEValues<3> values(mapping, fe, qf_cell,
+                           update_values | update_gradients | update_JxW_values |
+                           update_quadrature_points);
+        std::vector<double> pressures(n_q_points);
+        std::vector<Tensor<1,3>> displacements(n_q_points);
+        std::vector<Tensor<2,3>> gradients(n_q_points);
+        enum {volume, radial, pressure_integral, pressure_squared, volume_change, count};
+        double sums[count] = {};
+        double min_volume_ratio = std::numeric_limits<double>::infinity();
+        for (const auto &cell : dof_handler_ref.active_cell_iterators())
+          if (cell->is_locally_owned())
+            {
+              values.reinit(cell);
+              values[u_fe].get_function_values(ghosted, displacements);
+              values[u_fe].get_function_gradients(ghosted, gradients);
+              values[p_fluid_fe].get_function_values(ghosted, pressures);
+              for (unsigned int q = 0; q < n_q_points; ++q)
+                {
+                  const auto &point = values.quadrature_point(q);
+                  const double weight = values.JxW(q);
+                  const double radius = std::hypot(point[0], point[1]);
+                  const double radial_u =
+                    (displacements[q][0]*point[0] + displacements[q][1]*point[1]) / radius;
+                  const double J = determinant(Physics::Elasticity::Kinematics::F(gradients[q]));
+                  min_volume_ratio = std::min(min_volume_ratio, J);
+                  sums[volume] += weight;
+                  sums[radial] += radial_u * weight;
+                  sums[pressure_integral] += pressures[q] * weight;
+                  sums[pressure_squared] += pressures[q] * pressures[q] * weight;
+                  sums[volume_change] += (J - 1.0) * weight;
+                }
+            }
+
+        double totals[count];
+        Utilities::MPI::sum(sums, mpi_communicator, totals);
+        min_volume_ratio = Utilities::MPI::min(min_volume_ratio, mpi_communicator);
+        if (this_mpi_process == 0)
+          {
+            const double t = time->get_current();
+            const double V = totals[volume];
+            output << std::setprecision(16) << t << ','
+                   << motion.displacement_mm(0.5 * motion.length_mm(), t) << ','
+                   << totals[radial]/V << ',' << totals[pressure_integral]/V << ','
+                   << std::sqrt(totals[pressure_squared]/V) << ','
+                   << totals[volume_change]/V << ',' << min_volume_ratio << '\n';
+            output.flush();
+          }
+      }
+
+      bool adavn_stop_requested() const override
+      {
+        const auto &file = parameters.adavn.stop_file;
+        if (file.empty())
+          return false;
+        const double t = time->get_current();
+        const double eps = 8.0 * std::numeric_limits<double>::epsilon() * t;
+        if (std::floor((t+eps)/motion.period()) ==
+            std::floor((t-time->get_delta_t()+eps)/motion.period()))
+          return false;
+        const auto path = file.front() == '/' ? file : parameters.output_directory + "/" + file;
+        const int requested = this_mpi_process == 0 && std::ifstream(path).is_open();
+        if (!Utilities::MPI::broadcast(mpi_communicator, requested, 0))
+          return false;
+        pcout << "ADAVN stop requested at completed beat, t = " << t << " s." << std::endl;
+        return true;
+      }
+
+      ADAVN::WallMotion motion;
+    };
+
 }
 
 // @sect3{Main function}
@@ -14081,7 +14372,12 @@ int main (int argc, char *argv[])
       //Parameters::AllParameters parameters ("parameters.prm");
 
 
-      if (parameters.geom_type == "Ehlers_tube_step_load")
+      if (parameters.adavn.enabled)
+      {
+        AdavnCylinder solid_3d(parameters);
+        solid_3d.run();
+      }
+      else if (parameters.geom_type == "Ehlers_tube_step_load")
       {
         VerificationEhlers1999StepLoad<3> solid_3d(parameters);
         solid_3d.run();
