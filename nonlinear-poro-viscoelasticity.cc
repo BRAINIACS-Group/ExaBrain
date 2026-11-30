@@ -1639,6 +1639,7 @@ namespace NonLinearPoroViscoElasticity
         std::vector<double> channel_axis_direction;
         double              channel_radius;
         double              channel_tip_center_depth;
+        bool                channel_cap_drained;
 
         static void
         declare_parameters(ParameterHandler &prm);
@@ -1723,6 +1724,9 @@ namespace NonLinearPoroViscoElasticity
                             "Halbkugel-Spitze: Tiefe des Kugelmittelpunkts auf der Achse ab "
                             "'Channel axis point' [mm] (apply_mesh_spec.py druckt 'centre at t=...'); "
                             "< 0: flacher Boden ohne Manifold");
+          prm.declare_entry("Channel cap drained", "false",
+                            Patterns::Bool(),
+                            "Kanalspitze (id 31) drainiert (p = Drained pressure) statt undrainiert");
         }
         prm.leave_subsection();
 
@@ -1789,6 +1793,7 @@ namespace NonLinearPoroViscoElasticity
             Utilities::split_string_list(prm.get("Channel axis direction")));
           channel_radius = prm.get_double("Channel radius");
           channel_tip_center_depth = prm.get_double("Channel tip center depth");
+          channel_cap_drained = prm.get_bool("Channel cap drained");
         }
         prm.leave_subsection();
         prm.enter_subsection("testing_device@[type=porous_tension_compression_testing_device,instance=1]");
@@ -2193,6 +2198,11 @@ namespace NonLinearPoroViscoElasticity
         double       lin_rel_tol_tight;      // engere Toleranz im Problemfall
         double       newton_stag_ratio;      // Stagnationsschwelle
         unsigned int precon_refresh_its;     // FGMRES-Iterationen, ab denen neu faktorisiert wird
+        double       max_update_ratio;       // max. normierte Newton-Korrektur ab der 2. Iteration
+        double       max_cell_matrix;        // max. Betrag eines Eintrags der Zellmatrix
+        unsigned int stagnation_window;      // Stagnationserkennung: Fenster [Iterationen]
+        double       stagnation_reduction;   // Stagnationserkennung: geforderte Reduktion im Fenster
+        unsigned int stagnation_min_its;     // Stagnationserkennung: ab dieser Iteration
 
         static void
         declare_parameters(ParameterHandler &prm);
@@ -2244,6 +2254,26 @@ namespace NonLinearPoroViscoElasticity
           prm.declare_entry("Preconditioner refresh iterations", "15", 
                             Patterns::Integer(1),
                             "Refactorize at the next time step if FGMRES needed more iterations");
+
+          prm.declare_entry("Max update ratio", "2.0",
+                            Patterns::Double(0.0),
+                            "Cutback if the normalised Newton update exceeds this value after the first iteration");
+
+          prm.declare_entry("Max cell matrix entry", "1e15",
+                            Patterns::Double(0.0),
+                            "Cutback if a cell matrix entry exceeds this magnitude or is not finite");
+
+          prm.declare_entry("Stagnation window", "5",
+                            Patterns::Integer(1),
+                            "Cutback if the residual did not drop by 'Stagnation reduction' within this many iterations");
+
+          prm.declare_entry("Stagnation reduction", "0.1",
+                            Patterns::Double(0.0),
+                            "Required residual reduction factor within the stagnation window");
+
+          prm.declare_entry("Stagnation min iterations", "8",
+                            Patterns::Integer(1),
+                            "Stagnation check starts at this Newton iteration");
         }
         prm.leave_subsection();
       }
@@ -2262,6 +2292,11 @@ namespace NonLinearPoroViscoElasticity
           lin_rel_tol_tight       = prm.get_double("Linear relative tolerance tight");
           newton_stag_ratio       = prm.get_double("Newton stagnation ratio");
           precon_refresh_its      = prm.get_integer("Preconditioner refresh iterations");
+          max_update_ratio        = prm.get_double("Max update ratio");
+          max_cell_matrix         = prm.get_double("Max cell matrix entry");
+          stagnation_window       = prm.get_integer("Stagnation window");
+          stagnation_reduction    = prm.get_double("Stagnation reduction");
+          stagnation_min_its      = prm.get_integer("Stagnation min iterations");
         }
         prm.leave_subsection();
       }
@@ -5813,6 +5848,7 @@ Tensor<1, dim, T> get_beta_mode_1_all(const Tensor<1, dim, T> &lambda_iso) const
         const double tol_rhs_rel      = 1e-8;
         double lin_rel_tol_current    = parameters.lin_rel_tol;
         double residual_prev          = -1.0;
+        std::vector<double> res_hist;   // normierte Residuen je Iteration (Stagnationserkennung)
 
         //Iterate until error is below tolerance or max number iterations are reached
         while(newton_iteration < parameters.max_iterations_NR)
@@ -5976,6 +6012,18 @@ Tensor<1, dim, T> get_beta_mode_1_all(const Tensor<1, dim, T> &lambda_iso) const
             if (!std::isfinite(error_residual_norm.norm) || !std::isfinite(error_update_norm.norm)
                 || (newton_iteration > 0 && error_residual_norm.norm > 10.0))
               throw StepFailed("Newton divergiert");
+
+            // Korrektur nach der ersten Iteration zu gross: Newton schiesst ueber,
+            // die naechste Assemblierung wuerde entartete Zellmatrizen liefern.
+            if (newton_iteration > 0 && error_update_norm.norm > parameters.max_update_ratio)
+              throw StepFailed("Newton-Korrektur zu gross");
+
+            // Stagnation: Residuum nicht um 'Stagnation reduction' im Fenster gesunken
+            res_hist.push_back(error_residual_norm.norm);
+            if (newton_iteration >= std::max(parameters.stagnation_min_its, parameters.stagnation_window)
+                && error_residual_norm.norm > parameters.stagnation_reduction
+                                              * res_hist[newton_iteration - parameters.stagnation_window])
+              throw StepFailed("Newton stagniert");
 
             // Update
             solution_delta_OUT += newton_update;
@@ -6761,14 +6809,27 @@ lap(PhaseProbe::RESIDUAL);
 {
   static std::atomic<int> n_big{0};
   double cmax = 0.0;
+  bool finite = true;
   for (unsigned int i = 0; i < data.cell_matrix.m(); ++i)
-    for (unsigned int j = 0; j < data.cell_matrix.n(); ++j)
-      cmax = std::max(cmax, std::abs(data.cell_matrix(i, j)));
+    {
+      if (!std::isfinite(data.cell_rhs(i)))
+        finite = false;
+      for (unsigned int j = 0; j < data.cell_matrix.n(); ++j)
+        {
+          const double v = data.cell_matrix(i, j);
+          if (!std::isfinite(v))
+            finite = false;
+          cmax = std::max(cmax, std::abs(v));
+        }
+    }
   if (cmax > 1e10 && n_big++ < 20)
     std::cout << "[K-BIG] rank " << this_mpi_process
               << " cell " << cell->active_cell_index()
               << " center " << cell->center()
               << " max|K_loc|=" << cmax << std::endl;
+  // Entartete Zellmatrix: ueber den Zellfehler-Pfad -> StepFailed -> Rueckschritt
+  AssertThrow(finite && cmax <= parameters.max_cell_matrix,
+              ExcMessage("Zellmatrix entartet (nicht endlich oder zu gross)"));
 }
 
     }
@@ -14575,8 +14636,13 @@ class FullBrainRetractionChannel : public Solid<dim>
             }
             // Boundary-ID channel_boundary_id (Kanalwand): keine Druck-RB
             // -> natuerliche no-flow/undrained Randbedingung.
-            // Boundary-ID channel_cap_boundary_id (Kanalspitze): ebenfalls keine Druck-RB
-            // -> undrainiert wie die Wand (Werkzeugkontakt).
+            // Boundary-ID channel_cap_boundary_id (Kanalspitze): standardmaessig keine Druck-RB
+            // -> undrainiert wie die Wand (Werkzeugkontakt); mit 'Channel cap drained' drainiert.
+            if (this->parameters.channel_cap_drained)
+                VectorTools::interpolate_boundary_values(this->dof_handler_ref, channel_cap_boundary_id,
+                    Functions::ConstantFunction<dim>(this->time->get_timestep() < 2 ? this->parameters.drained_pressure : 0.0,
+                                                     this->n_components),
+                    constraints, this->fe.component_mask(this->pressure));
 
             // Radiale Dilatation der Kanalwand
             if (this->parameters.load_type == "displacement") {
