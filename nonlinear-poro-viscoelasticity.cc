@@ -2203,6 +2203,7 @@ namespace NonLinearPoroViscoElasticity
         unsigned int stagnation_window;      // Stagnationserkennung: Fenster [Iterationen]
         double       stagnation_reduction;   // Stagnationserkennung: geforderte Reduktion im Fenster
         unsigned int stagnation_min_its;     // Stagnationserkennung: ab dieser Iteration
+        double       min_J_margin;           // Rueckschritt, wenn J <= max(J_cp, n0S) + Abstand
 
         static void
         declare_parameters(ParameterHandler &prm);
@@ -2274,6 +2275,10 @@ namespace NonLinearPoroViscoElasticity
           prm.declare_entry("Stagnation min iterations", "8",
                             Patterns::Integer(1),
                             "Stagnation check starts at this Newton iteration");
+
+          prm.declare_entry("Min J margin", "1e-4",
+                            Patterns::Double(0.0),
+                            "Cutback if J at a quadrature point drops to max(compaction point, n0S) + this margin or below");
         }
         prm.leave_subsection();
       }
@@ -2297,6 +2302,7 @@ namespace NonLinearPoroViscoElasticity
           stagnation_window       = prm.get_integer("Stagnation window");
           stagnation_reduction    = prm.get_double("Stagnation reduction");
           stagnation_min_its      = prm.get_integer("Stagnation min iterations");
+          min_J_margin            = prm.get_double("Min J margin");
         }
         prm.leave_subsection();
       }
@@ -6387,6 +6393,25 @@ for (unsigned int q = 0; q < n_q_points; ++q)
         Assert(dof_group[k] <= p_fluid_block, ExcInternalError());
     }
 lap(PhaseProbe::QP_SOLUTION);
+
+        // J darf den Kompaktionspunkt nicht erreichen: dahinter kehren Volumenspannung
+        // und Permeabilitaet ihr Vorzeichen um. Fehler -> Rueckschritt wie bei entarteter Zellmatrix.
+        {
+          const double J_limit = std::max(parameters.compaction_point, parameters.solid_vol_frac)
+                                 + parameters.min_J_margin;
+          for (unsigned int q = 0; q < n_q_points; ++q)
+            {
+              Tensor<2, dim> F;
+              for (unsigned int dd = 0; dd < dim; ++dd)
+                for (unsigned int ee = 0; ee < dim; ++ee)
+                  F[dd][ee] = Tensor<0, dim, double>(scratch.solution_grads_u_total[q][dd][ee])
+                              + (dd == ee ? 1.0 : 0.0);
+              const double J = determinant(F);
+              AssertThrow(J > J_limit,
+                          ExcMessage("J am Kompaktionspunkt: J = " + std::to_string(J)
+                                     + " <= " + std::to_string(J_limit)));
+            }
+        }
 
         /*
         for (unsigned int q = 0; q < n_q_points; ++q)
