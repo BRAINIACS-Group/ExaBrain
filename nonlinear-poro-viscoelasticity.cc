@@ -4835,6 +4835,21 @@ Tensor<1, dim, T> get_beta_mode_1_all(const Tensor<1, dim, T> &lambda_iso) const
             {
                 return {};
             }
+            // Flaechen fuer den konsistenten Kontaktdruck (hoechstens zwei) und Normale ins Gewebe
+            // (Referenzkonfiguration). Leer = keine Ausgabe.
+            virtual std::vector<types::boundary_id>
+                     get_wall_pressure_boundary_ids_for_output () const
+            {
+                return {};
+            }
+            virtual Tensor<1,dim>
+                     get_wall_pressure_direction (const types::boundary_id &boundary_id,
+                                                  const Point<dim>         &pt) const
+            {
+                (void)boundary_id;
+                (void)pt;
+                return Tensor<1,dim>();
+            }
             virtual std::vector<double> get_dirichlet_load
                     (const types::boundary_id   &boundary_id,
                      const int                  &direction) const = 0;
@@ -5013,6 +5028,9 @@ Tensor<1, dim, T> get_beta_mode_1_all(const Tensor<1, dim, T> &lambda_iso) const
             // assembly with the same cell contributions as system_rhs_nb (i.e. it stores -R).
             // Used to compute variationally consistent reaction forces and boundary fluid fluxes.
             TrilinosWrappers::MPI::Vector  rhs_unconstrained_nb;
+            // Stuetzstellen (Referenz) der eigenen Verschiebungs-DoFs auf den Wandflaechen, einmal berechnet
+            mutable std::map<types::global_dof_index, Point<dim>> wall_support_points;
+            mutable bool wall_support_points_ready = false;
 
             struct ConsistentBoundaryQuantities
             {
@@ -5025,6 +5043,9 @@ Tensor<1, dim, T> get_beta_mode_1_all(const Tensor<1, dim, T> &lambda_iso) const
               Tensor<1,dim> reaction_vol;
               Tensor<1,dim> reaction_fluid;
               Tensor<1,dim> split_defect;            // reaction_force - sum of split - body force part (should be ~0)
+              // Kontaktdruck je Wandflaeche: F_n = sum_i R_i n(X_i), A = aktuelle Flaeche, p_c = F_n / A
+              std::array<double,2> wall_force = {{0.0, 0.0}};
+              std::array<double,2> wall_area  = {{0.0, 0.0}};
             };
             ConsistentBoundaryQuantities
             compute_consistent_boundary_quantities(const TrilinosWrappers::MPI::BlockVector &solution_total) const;
@@ -7689,6 +7710,70 @@ lap(PhaseProbe::RESIDUAL);
         result.split_defect   = result.reaction_force
                               - (result.reaction_eq + result.reaction_neq + result.reaction_vol
                                  + result.reaction_fluid + r_body);
+
+        // Kontaktdruck auf Wandflaechen: Knotenreaktionen auf die Normale ins Gewebe projiziert,
+        // geteilt durch die aktuelle Flaeche. DoFs auf gemeinsamen Kanten zaehlen zur ersten Flaeche.
+        const std::vector<types::boundary_id> wall_ids = get_wall_pressure_boundary_ids_for_output();
+        const unsigned int n_walls = std::min<unsigned int>(wall_ids.size(), 2);
+        if (n_walls > 0)
+        {
+            if (!wall_support_points_ready)
+            {
+                const std::set<types::boundary_id> ids(wall_ids.begin(), wall_ids.begin() + n_walls);
+                const IndexSet wall_dofs
+                  = DoFTools::extract_boundary_dofs(dof_handler_ref, mask_u_all, ids) & locally_owned_dofs;
+                const std::map<types::global_dof_index, Point<dim>> all_points
+                  = DoFTools::map_dofs_to_support_points(mapping, dof_handler_ref, mask_u_all);
+                for (const auto i : wall_dofs)
+                    wall_support_points[i] = all_points.at(i);
+                wall_support_points_ready = true;
+            }
+
+            std::set<types::global_dof_index> counted;
+            for (unsigned int w=0; w<n_walls; ++w)
+                for (unsigned int d=0; d<dim; ++d)
+                {
+                    ComponentMask mask_d(n_components, false);
+                    mask_d.set(first_u_component + d, true);
+                    const IndexSet dofs
+                      = DoFTools::extract_boundary_dofs(dof_handler_ref, mask_d, {wall_ids[w]}) & locally_owned_dofs;
+                    for (const auto i : dofs)
+                        if (counted.insert(i).second)
+                            result.wall_force[w] += R(i) * get_wall_pressure_direction(wall_ids[w], wall_support_points.at(i))[d];
+                }
+
+            // Aktuelle Flaeche: da = J |F^{-T} N| dA
+            FEFaceValues<dim> fe_face(mapping, fe, qf_face, update_gradients | update_normal_vectors | update_JxW_values);
+            std::vector<Tensor<2,dim>> grads_f(qf_face.size());
+            for (const auto &cell : dof_handler_ref.active_cell_iterators())
+            {
+                if (!cell->is_locally_owned())
+                    continue;
+                for (unsigned int f=0; f<GeometryInfo<dim>::faces_per_cell; ++f)
+                {
+                    if (!cell->face(f)->at_boundary())
+                        continue;
+                    for (unsigned int w=0; w<n_walls; ++w)
+                        if (cell->face(f)->boundary_id() == wall_ids[w])
+                        {
+                            fe_face.reinit(cell, f);
+                            fe_face[u_fe].get_function_gradients(solution_total, grads_f);
+                            for (unsigned int q=0; q<qf_face.size(); ++q)
+                            {
+                                const Tensor<2,dim> F = Physics::Elasticity::Kinematics::F(grads_f[q]);
+                                result.wall_area[w] += determinant(F)
+                                                     * (transpose(invert(F)) * fe_face.normal_vector(q)).norm()
+                                                     * fe_face.JxW(q);
+                            }
+                        }
+                }
+            }
+            for (unsigned int w=0; w<n_walls; ++w)
+            {
+                result.wall_force[w] = dealii::Utilities::MPI::sum(result.wall_force[w], mpi_communicator);
+                result.wall_area[w]  = dealii::Utilities::MPI::sum(result.wall_area[w],  mpi_communicator);
+            }
+        }
         return result;
       }
 
@@ -8416,7 +8501,7 @@ lap(PhaseProbe::RESIDUAL);
                 plotpointfile << std::setw(15) << 1.0 << ",";
                 plotpointfile << std::setw(15) << 1.0 << ",";
 
-                for (unsigned int d=0; d<(6*dim+3); ++d)
+                for (unsigned int d=0; d<(6*dim+3+6); ++d)
                     plotpointfile << std::setw(15) << 0.0 << ",";
             }
             else
@@ -8462,6 +8547,12 @@ lap(PhaseProbe::RESIDUAL);
                                                consistent.split_defect})
                   for (unsigned int d=0; d<dim; ++d)
                     plotpointfile << std::setw(15) << ff * r[d] << ",";   // Split eq/neq/vol/fluid/defect
+
+                for (unsigned int w=0; w<2; ++w)
+                  plotpointfile << std::setw(15) << consistent.wall_force[w] << ","
+                                << std::setw(15) << consistent.wall_area[w] << ","
+                                << std::setw(15) << (consistent.wall_area[w] > 0.0
+                                                     ? consistent.wall_force[w] / consistent.wall_area[w] : 0.0) << ",";
             }
             plotpointfile << std::endl;
         }
@@ -8507,7 +8598,7 @@ lap(PhaseProbe::RESIDUAL);
 					  << std::endl
 					  << "#";
 
-		unsigned int columns = 54;
+		unsigned int columns = 60;
 		for (unsigned int d=1; d<columns; ++d)
 			plotpointfile << std::setw(15)<< d <<",";
 
@@ -8556,6 +8647,9 @@ lap(PhaseProbe::RESIDUAL);
     for (const char *name : {"r_eq [", "r_neq [", "r_vol [", "r_fluid [", "split_def ["})
 			for (unsigned int d=0; d<dim; ++d)
 				plotpointfile << std::right << std::setw(13) << name << d << "],";
+
+    for (const char *name : {"Fn_wall1,", "A_wall1,", "pc_wall1,", "Fn_wall2,", "A_wall2,", "pc_wall2,"})
+			plotpointfile << std::right << std::setw(16) << name;
 		
      plotpointfile << std::endl;
     }
@@ -14711,6 +14805,28 @@ class FullBrainRetractionChannel : public Solid<dim>
         virtual types::boundary_id get_reaction_boundary_id_for_output() const override
         {
             return channel_boundary_id;
+        }
+
+        // Kontaktdruck: Wand 1 = Kanalwand (radial von der Achse weg), Wand 2 = Kappe (von der Spitzenmitte weg)
+        virtual std::vector<types::boundary_id> get_wall_pressure_boundary_ids_for_output() const override
+        {
+            return {channel_boundary_id, channel_cap_boundary_id};
+        }
+
+        virtual Tensor<1,dim> get_wall_pressure_direction(const types::boundary_id &boundary_id,
+                                                          const Point<dim>         &pt) const override
+        {
+            const Tensor<1,dim> a = channel_axis_direction / channel_axis_direction.norm();
+            Tensor<1,dim> n;
+            if (boundary_id == channel_cap_boundary_id)
+                n = pt - (channel_axis_point + this->parameters.channel_tip_center_depth * a);
+            else
+            {
+                n = pt - channel_axis_point;
+                n -= (n * a) * a;
+            }
+            const double len = n.norm();
+            return (len > 0.0) ? Tensor<1,dim>(n / len) : Tensor<1,dim>();
         }
 
         virtual double get_prescribed_fluid_flow (const types::boundary_id &boundary_id, const Point<dim> &pt) const override
