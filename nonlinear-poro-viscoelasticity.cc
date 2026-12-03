@@ -14084,6 +14084,33 @@ lap(PhaseProbe::RESIDUAL);
           }
     };
 
+    // Verfolgter Punkt auf einem Randstueck (Indenter, Spatel): Knoten, der dem Schwerpunkt des Randstuecks am naechsten
+    // liegt, ueber alle MPI-Ranks gesammelt (jeder Rank sieht nur seine eigenen Zellen). Ergebnis auf allen Ranks gleich.
+    template <int dim>
+    Point<dim> boundary_patch_center_vertex(const parallel::distributed::Triangulation<dim> &tria,
+                                            const types::boundary_id id, const MPI_Comm comm)
+    {
+      std::vector<Point<dim> > local_pts;
+      for (const auto &cell : tria.active_cell_iterators())
+        if (cell->is_locally_owned() && cell->at_boundary())
+          for (const auto &face : cell->face_iterators())
+            if (face->at_boundary() && face->boundary_id() == id)
+              for (unsigned int v = 0; v < GeometryInfo<dim>::vertices_per_face; ++v)
+                local_pts.push_back(face->vertex(v));
+      std::vector<Point<dim> > pts;
+      for (const auto &p : Utilities::MPI::all_gather(comm, local_pts))
+        pts.insert(pts.end(), p.begin(), p.end());
+      AssertThrow(!pts.empty(), ExcMessage("boundary id of tracked point not found in mesh"));
+      Point<dim> c;
+      for (const auto &p : pts)
+        c += p;
+      c /= static_cast<double>(pts.size());
+      Point<dim> best = pts[0];
+      for (const auto &p : pts)
+        if (p.distance(c) < best.distance(c))
+          best = p;
+      return best;
+    }
     // Full-brain simulations
     template <int dim>
     class FullBrainBase : public Solid<dim>
@@ -14100,7 +14127,12 @@ lap(PhaseProbe::RESIDUAL);
               //std::ifstream input_path("/Users/alexandergreiner/Desktop/Promotion/simulations/full_brain/indentation_brains/OAS1_0002_MR1_UCD_noCSF_superior.inp");
               //std::ifstream input_path("/Users/alexandergreiner/Desktop/Promotion/simulations/full_brain/indentation_brains/OAS1_0002_MR1_UCD_HR.inp");
               //std::ifstream input_path("/home/hpc/iwtm/iwtm107h/full-brain/indentation/OAS1_0002_MR1_UCD_noCSF_superior.inp");
-              std::ifstream input_path("/home/hpc/iwtm/iwtm107h/full-brain/indentation/OAS1_0002_MR1_UCD_HR.inp");
+              // Netz aus 'Mesh file' (subsection geometry); leer = alter HR-Pfad auf Fritz
+              const std::string mesh_file = this->parameters.mesh_file.empty()
+                  ? std::string("/home/hpc/iwtm/iwtm107h/full-brain/indentation/OAS1_0002_MR1_UCD_HR.inp")
+                  : this->parameters.mesh_file;
+              std::ifstream input_path(mesh_file);
+              AssertThrow(input_path.good(), ExcMessage("Mesh file <" + mesh_file + "> not found"));
               dealii::GridIn<dim> gridIn;
               gridIn.attach_triangulation(this->triangulation);
               gridIn.read_ucd(input_path);
@@ -14132,41 +14164,13 @@ lap(PhaseProbe::RESIDUAL);
               std::cout << std::endl;
             }
 
-            virtual void define_tracked_vertices(std::vector<Point<dim> > &tracked_vertices) override 
+            virtual void define_tracked_vertices(std::vector<Point<dim> > &tracked_vertices) override
             {
-              const types::boundary_id target_id = 1; // Deine gesuchte ID
-              std::set<unsigned int> vertex_indices;
-
-              for (const auto &cell : this->triangulation.active_cell_iterators()) {
-                  if (cell->at_boundary()) {
-                      for (const auto &face : cell->face_iterators()) {
-                          if (face->at_boundary() && face->boundary_id() == target_id) {
-                              // Gehe durch alle Eckpunkte dieser Fläche
-                              for (unsigned int v = 0; v < GeometryInfo<dim>::vertices_per_face; ++v){
-                                  // Wir speichern den Index, um Duplikate zu vermeiden
-                                  vertex_indices.insert(face->vertex_index(v));
-                              }
-                          }
-                      }
-                  }
-              }
-
-              // // Ausgabe der Koordinaten
-              // std::cout << "Koordinaten der Vertices für Boundary ID " << static_cast<unsigned int>(target_id) << ":" << std::endl;
-              // for (auto v_idx : vertex_indices)
-              // {
-              //     Point<dim> coord = this->triangulation.get_vertices()[v_idx];
-              //     std::cout << "Vertex " << v_idx << ": " << coord << std::endl;
-              // }
-              
-              // Erstelle einen Iterator, der auf den Anfang des Sets zeigt
-              auto it = vertex_indices.begin();
-              // Verschiebe den Iterator um 4 Positionen nach vorne
-              std::advance(it, 4); 
-              // Hole den fünften Vertex-Index
-              unsigned int fifth_v_idx = *it;
-              tracked_vertices[0] = this->triangulation.get_vertices()[fifth_v_idx];
-              // std::cout << tracked_vertices[0][0] << " " << tracked_vertices[0][1] << " " << tracked_vertices[0][2] << " " << std::endl;
+              // Indentermitte (id 1), Knoten an der Oberflaeche (vorgegebene Verschiebung), auf allen Ranks gleich.
+              // Vorher: 5. Knoten der lokal sichtbaren id-1-Flaechen (falsch unter MPI), Punkt [1] blieb (0,0,0) (Ventrikel).
+              Point<dim> p = boundary_patch_center_vertex(this->triangulation, 1, this->mpi_communicator);
+              tracked_vertices[0] = p;
+              tracked_vertices[1] = p;
             }
 
             virtual void make_dirichlet_constraints(AffineConstraints<double> &constraints) override 
@@ -14212,6 +14216,11 @@ lap(PhaseProbe::RESIDUAL);
                                                           constraints,
                                                           this->fe.component_mask(this->pressure));
               }
+              // Ventrikelwand (id 40, Netze *_noVent) drainiert wie die Oberflaeche
+              VectorTools::interpolate_boundary_values(this->dof_handler_ref, 40,
+                  Functions::ConstantFunction<dim>(this->time->get_timestep() < 2 ? this->parameters.drained_pressure : 0.0,
+                                                   this->n_components),
+                  constraints, this->fe.component_mask(this->pressure));
               
               // Apply displacement to loaded top surface
               if (this->parameters.load_type == "displacement") {
@@ -14252,7 +14261,7 @@ lap(PhaseProbe::RESIDUAL);
             virtual std::pair<types::boundary_id,types::boundary_id> get_drained_boundary_id_for_output() const override
 			      {
               // the whole brain surface is drained except from the loaded part
-		        	return std::make_pair(0,2);
+		        	return std::make_pair(0,200);
 		        }
 
     		    // Define Dirichlet load, definition in derived classes
@@ -14305,14 +14314,39 @@ lap(PhaseProbe::RESIDUAL);
         private:
             virtual void make_grid() override
             {
-              // TODO: Pfad anpassen, sobald das Inzisions-Mesh existiert.
               // Konvention der Boundary-IDs: 200 = Hirnboden (fest), 0 = restliche
-              // freie Hirnoberflaeche (drained), 11 = Spatel A, 12 = Spatel B
-              // (beide undrained/no-flow).
-              std::ifstream input_path("/home/hpc/iwtm/iwtm107h/full-brain/retraction/OAS1_0002_MR1_UCD_HR_incision.inp");
+              // freie Hirnoberflaeche und freie Schlitzflaechen (drained), 40 = Ventrikelwand
+              // (drained), 11 = Spatel A (+z), 12 = Spatel B (-z) (beide undrained/no-flow).
+              // Wie beim Kanal: nur die noetige Glaettung (geht nur bei leerer Triangulation).
+              this->triangulation.set_mesh_smoothing(Triangulation<dim>::limit_level_difference_at_vertices);
+              std::ifstream input_path(this->parameters.mesh_file);
+              AssertThrow(input_path.good(),
+                          ExcMessage("Mesh file <" + this->parameters.mesh_file + "> not found"));
               dealii::GridIn<dim> gridIn;
               gridIn.attach_triangulation(this->triangulation);
               gridIn.read_ucd(input_path);
+
+              // Wie beim Kanal zweimal alle Zellen verfeinern, die mit mindestens einem
+              // Knoten an einer Spatelflaeche liegen.
+              for (unsigned int cycle = 0; cycle < 2; ++cycle)
+              {
+                  std::set<unsigned int> spatula_vertices;
+                  for (const auto &cell : this->triangulation.active_cell_iterators())
+                      if (!cell->is_artificial())
+                          for (const auto &face : cell->face_iterators())
+                              if (face->at_boundary() && (face->boundary_id() == 11 || face->boundary_id() == 12))
+                                  for (unsigned int v = 0; v < face->n_vertices(); ++v)
+                                      spatula_vertices.insert(face->vertex_index(v));
+                  for (const auto &cell : this->triangulation.active_cell_iterators())
+                      if (cell->is_locally_owned())
+                          for (unsigned int v = 0; v < cell->n_vertices(); ++v)
+                              if (spatula_vertices.count(cell->vertex_index(v)))
+                              {
+                                  cell->set_refine_flag();
+                                  break;
+                              }
+                  this->triangulation.execute_coarsening_and_refinement();
+              }
 
               std::set<types::material_id> unique_material_ids;
               std::set<types::boundary_id> unique_boundary_ids;
@@ -14339,24 +14373,14 @@ lap(PhaseProbe::RESIDUAL);
 
             virtual void define_tracked_vertices(std::vector<Point<dim> > &tracked_vertices) override
             {
-              const types::boundary_id target_id = 11; // Spatel A
-              std::set<unsigned int> vertex_indices;
-
-              for (const auto &cell : this->triangulation.active_cell_iterators()) {
-                  if (cell->at_boundary()) {
-                      for (const auto &face : cell->face_iterators()) {
-                          if (face->at_boundary() && face->boundary_id() == target_id) {
-                              for (unsigned int v = 0; v < GeometryInfo<dim>::vertices_per_face; ++v)
-                                  vertex_indices.insert(face->vertex_index(v));
-                          }
-                      }
-                  }
-              }
-
-              auto it = vertex_indices.begin();
-              std::advance(it, 4);
-              unsigned int fifth_v_idx = *it;
-              tracked_vertices[0] = this->triangulation.get_vertices()[fifth_v_idx];
+              // Spatelmitten, je 0.5 mm ins Gewebe der eigenen Seite (sonst liegt der Punkt auf dem Riss und die
+              // Suche kann die Zelle der Gegenseite treffen): [0] Spatel A (id 11, +z), [1] Spatel B (id 12, -z).
+              Point<dim> pa = boundary_patch_center_vertex(this->triangulation, 11, this->mpi_communicator);
+              Point<dim> pb = boundary_patch_center_vertex(this->triangulation, 12, this->mpi_communicator);
+              pa[2] += 0.5;
+              pb[2] -= 0.5;
+              tracked_vertices[0] = pa;
+              tracked_vertices[1] = pb;
             }
 
             virtual void make_dirichlet_constraints(AffineConstraints<double> &constraints) override
@@ -14395,6 +14419,11 @@ lap(PhaseProbe::RESIDUAL);
                                                           constraints,
                                                           this->fe.component_mask(this->pressure));
               }
+              // Ventrikelwand (id 40, Netze *_noVent) drainiert wie die Oberflaeche
+              VectorTools::interpolate_boundary_values(this->dof_handler_ref, 40,
+                  Functions::ConstantFunction<dim>(this->time->get_timestep() < 2 ? this->parameters.drained_pressure : 0.0,
+                                                   this->n_components),
+                  constraints, this->fe.component_mask(this->pressure));
               // Boundary IDs 11 and 12 (spatula contact surfaces): keine Druck-RB
               // -> natuerliche no-flow/undrained Randbedingung.
 
@@ -14431,7 +14460,22 @@ lap(PhaseProbe::RESIDUAL);
 
             virtual types::boundary_id get_reaction_boundary_id_for_output() const override
             {
-                return 11; // Spatel A; Spatel B (id 12) bei Bedarf separat auswerten
+                return 11; // Spatel A; Spatel B (id 12) ueber den Kontaktdruck (Wand 2)
+            }
+
+            // Kontaktdruck: Wand 1 = Spatel A (Normale ins Gewebe +z), Wand 2 = Spatel B (-z)
+            virtual std::vector<types::boundary_id> get_wall_pressure_boundary_ids_for_output() const override
+            {
+                return {11, 12};
+            }
+
+            virtual Tensor<1,dim> get_wall_pressure_direction(const types::boundary_id &boundary_id,
+                                                              const Point<dim>         &pt) const override
+            {
+                (void)pt;
+                Tensor<1,dim> n;
+                n[2] = (boundary_id == 11) ? 1.0 : -1.0;
+                return n;
             }
 
             virtual double get_prescribed_fluid_flow (const types::boundary_id &boundary_id, const Point<dim> &pt) const override
