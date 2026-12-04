@@ -2204,6 +2204,7 @@ namespace NonLinearPoroViscoElasticity
         double       stagnation_reduction;   // Stagnationserkennung: geforderte Reduktion im Fenster
         unsigned int stagnation_min_its;     // Stagnationserkennung: ab dieser Iteration
         double       min_J_margin;           // Rueckschritt, wenn J <= max(J_cp, n0S) + Abstand
+        unsigned int mumps_mem_relax;        // MUMPS ICNTL(14): Arbeitsspeicher-Reserve in %
 
         static void
         declare_parameters(ParameterHandler &prm);
@@ -2256,6 +2257,10 @@ namespace NonLinearPoroViscoElasticity
                             Patterns::Integer(1),
                             "Refactorize at the next time step if FGMRES needed more iterations");
 
+          prm.declare_entry("MUMPS memory relaxation", "20",
+                            Patterns::Integer(0),
+                            "MUMPS ICNTL(14): percentage added to the estimated working space");
+
           prm.declare_entry("Max update ratio", "2.0",
                             Patterns::Double(0.0),
                             "Cutback if the normalised Newton update exceeds this value after the first iteration");
@@ -2297,6 +2302,7 @@ namespace NonLinearPoroViscoElasticity
           lin_rel_tol_tight       = prm.get_double("Linear relative tolerance tight");
           newton_stag_ratio       = prm.get_double("Newton stagnation ratio");
           precon_refresh_its      = prm.get_integer("Preconditioner refresh iterations");
+          mumps_mem_relax         = prm.get_integer("MUMPS memory relaxation");
           max_update_ratio        = prm.get_double("Max update ratio");
           max_cell_matrix         = prm.get_double("Max cell matrix entry");
           stagnation_window       = prm.get_integer("Stagnation window");
@@ -5824,7 +5830,7 @@ Tensor<1, dim, T> get_beta_mode_1_all(const Tensor<1, dim, T> &lambda_iso) const
         //IC(16) = 9;   // threads from environment
         IC(40) = 0;   // adaptive precision
         //IC(22) = 1;   // out-of-core mode
-        IC(14) = 20;   // memory relaxation
+        IC(14) = parameters.mumps_mem_relax;   // memory relaxation (Standard 20)
         //IC(23) = 3000; // RAM per MPI process (in MB)
         IC(58) = 2;   // efficient symbolic factorization
         #undef IC
