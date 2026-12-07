@@ -1643,6 +1643,8 @@ namespace NonLinearPoroViscoElasticity
         // full_brain_retraction_spatula: weicher Auslauf der Spatelverschiebung zum Rand der Spatelflaeche
         double              spatula_taper_width;
         double              spatula_taper_edge_factor;
+        // full_brain_indenter: Eindrueckrichtung (leer = wie bisher nur u_y vorgegeben)
+        std::vector<double> indenter_direction;
 
         static void
         declare_parameters(ParameterHandler &prm);
@@ -1738,6 +1740,11 @@ namespace NonLinearPoroViscoElasticity
                             Patterns::Double(0.0, 1.0),
                             "Anteil der Spatelverschiebung direkt am Rand der Spatelflaeche (glatter Uebergang "
                             "auf 1 im Abstand 'Spatula taper width')");
+          prm.declare_entry("Indenter direction", "",
+                            Patterns::Anything(),
+                            "full_brain_indenter: Richtung der Eindrueckung (3 Werte, wird normiert). Leer = wie bisher: "
+                            "nur u_y = Load vorgegeben, tangential frei. Gesetzt: alle drei Komponenten u = Load * Richtung "
+                            "(haftender Indenter, wie Griffiths 2023)");
         }
         prm.leave_subsection();
 
@@ -1807,6 +1814,13 @@ namespace NonLinearPoroViscoElasticity
           channel_cap_drained = prm.get_bool("Channel cap drained");
           spatula_taper_width = prm.get_double("Spatula taper width");
           spatula_taper_edge_factor = prm.get_double("Spatula taper edge factor");
+          indenter_direction.clear();
+          if (!prm.get("Indenter direction").empty())
+          {
+            indenter_direction = Utilities::string_to_double(
+              Utilities::split_string_list(prm.get("Indenter direction")));
+            AssertThrow(indenter_direction.size() == 3, ExcMessage("Indenter direction: 3 Werte erwartet"));
+          }
         }
         prm.leave_subsection();
         prm.enter_subsection("testing_device@[type=porous_tension_compression_testing_device,instance=1]");
@@ -14326,13 +14340,30 @@ lap(PhaseProbe::RESIDUAL);
               // Apply displacement to loaded top surface
               if (this->parameters.load_type == "displacement") {
                   const std::vector<double> value = get_dirichlet_load(1,1);
-                  
+                  const std::vector<double> &dir = this->parameters.indenter_direction;
+
+                  if (dir.empty()) {
                   VectorTools::interpolate_boundary_values(
                       this->dof_handler_ref,
                           1,
                           Functions::ConstantFunction<dim>(value[1],this->n_components), //TODO: dont use minus sign, work with sign function in get_dirichlet_load
                           constraints,
                           this->fe.component_mask(this->y_displacement));
+                  } else {
+                      // Schraege Eindrueckung (Griffiths 2023: anterior/lateral/posterior): alle drei Komponenten
+                      // u = Load * Richtung (normiert), Inkrement wie bisher aus get_dirichlet_load (Betrag in value[1])
+                      const double nrm = std::sqrt(dir[0]*dir[0] + dir[1]*dir[1] + dir[2]*dir[2]);
+                      AssertThrow(nrm > 0.0, ExcMessage("Indenter direction ist der Nullvektor"));
+                      std::vector<double> u(this->n_components, 0.0);
+                      u[this->x_displacement.component] = value[1] * dir[0] / nrm;
+                      u[this->y_displacement.component] = value[1] * dir[1] / nrm;
+                      u[this->z_displacement.component] = value[1] * dir[2] / nrm;
+                      VectorTools::interpolate_boundary_values(
+                          this->dof_handler_ref, 1,
+                          Functions::ConstantFunction<dim>(u),
+                          constraints,
+                          (this->fe.component_mask(this->x_displacement) | this->fe.component_mask(this->y_displacement) | this->fe.component_mask(this->z_displacement)));
+                  }
               }
             }
 
