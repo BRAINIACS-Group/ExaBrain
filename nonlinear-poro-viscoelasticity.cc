@@ -14297,7 +14297,9 @@ lap(PhaseProbe::RESIDUAL);
                                                        constraints,
                                                        (this->fe.component_mask(this->x_displacement) | this->fe.component_mask(this->y_displacement) | this->fe.component_mask(this->z_displacement)));
 
-              // sticky contact at indenter
+              // sticky contact at indenter (nur ohne 'Indenter direction'; mit Richtung legt der Richtungsblock unten
+              // alle drei Komponenten fest. Vorher gesetzte DoFs ueberschreibt interpolate_boundary_values nicht.)
+              if (this->parameters.indenter_direction.empty())
               VectorTools::interpolate_boundary_values(this->dof_handler_ref,
                                                        1,
                                                        Functions::ZeroFunction<dim>(this->n_components),
