@@ -1640,6 +1640,9 @@ namespace NonLinearPoroViscoElasticity
         double              channel_radius;
         double              channel_tip_center_depth;
         bool                channel_cap_drained;
+        // full_brain_retraction_spatula: weicher Auslauf der Spatelverschiebung zum Rand der Spatelflaeche
+        double              spatula_taper_width;
+        double              spatula_taper_edge_factor;
 
         static void
         declare_parameters(ParameterHandler &prm);
@@ -1727,6 +1730,14 @@ namespace NonLinearPoroViscoElasticity
           prm.declare_entry("Channel cap drained", "false",
                             Patterns::Bool(),
                             "Kanalspitze (id 31) drainiert (p = Drained pressure) statt undrainiert");
+          prm.declare_entry("Spatula taper width", "0.0",
+                            Patterns::Double(0.0),
+                            "full_brain_retraction_spatula: Breite [mm] des weichen Auslaufs der vorgegebenen Spatel-"
+                            "verschiebung zum Rand der Spatelflaeche (id 11/12). 0 = konstant wie bisher.");
+          prm.declare_entry("Spatula taper edge factor", "0.5",
+                            Patterns::Double(0.0, 1.0),
+                            "Anteil der Spatelverschiebung direkt am Rand der Spatelflaeche (glatter Uebergang "
+                            "auf 1 im Abstand 'Spatula taper width')");
         }
         prm.leave_subsection();
 
@@ -1794,6 +1805,8 @@ namespace NonLinearPoroViscoElasticity
           channel_radius = prm.get_double("Channel radius");
           channel_tip_center_depth = prm.get_double("Channel tip center depth");
           channel_cap_drained = prm.get_bool("Channel cap drained");
+          spatula_taper_width = prm.get_double("Spatula taper width");
+          spatula_taper_edge_factor = prm.get_double("Spatula taper edge factor");
         }
         prm.leave_subsection();
         prm.enter_subsection("testing_device@[type=porous_tension_compression_testing_device,instance=1]");
@@ -14117,6 +14130,88 @@ lap(PhaseProbe::RESIDUAL);
           best = p;
       return best;
     }
+
+    // Randkanten eines Randstuecks (z.B. Spatelflaeche): Kanten der Flaechen mit boundary id 'id', die nur zu einer
+    // dieser Flaechen gehoeren. Ueber alle MPI-Ranks gesammelt (eine innere Kante kann zu Flaechen zweier Ranks gehoeren),
+    // Kanten ueber gerundete Endpunkte erkannt. Ergebnis auf allen Ranks gleich.
+    template <int dim>
+    std::vector<std::pair<Point<dim>, Point<dim> > >
+    boundary_patch_rim_edges(const parallel::distributed::Triangulation<dim> &tria,
+                             const types::boundary_id id, const MPI_Comm comm)
+    {
+      std::vector<std::pair<Point<dim>, Point<dim> > > local_edges;
+      for (const auto &cell : tria.active_cell_iterators())
+        if (cell->is_locally_owned() && cell->at_boundary())
+          for (const auto &face : cell->face_iterators())
+            if (face->at_boundary() && face->boundary_id() == id)
+              for (unsigned int l = 0; l < GeometryInfo<dim>::lines_per_face; ++l)
+                local_edges.emplace_back(face->line(l)->vertex(0), face->line(l)->vertex(1));
+      auto key = [](const Point<dim> &a, const Point<dim> &b)
+      {
+        std::array<long long, 2*dim> ka, kb;
+        for (unsigned int d = 0; d < dim; ++d)
+        {
+          ka[d] = std::llround(a[d] * 1e6);
+          kb[d] = std::llround(b[d] * 1e6);
+        }
+        std::array<long long, 4*dim> k;
+        const bool a_first = std::lexicographical_compare(ka.begin(), ka.begin() + dim, kb.begin(), kb.begin() + dim);
+        for (unsigned int d = 0; d < dim; ++d)
+        {
+          k[d]       = a_first ? ka[d] : kb[d];
+          k[dim + d] = a_first ? kb[d] : ka[d];
+        }
+        return std::vector<long long>(k.begin(), k.begin() + 2*dim);
+      };
+      std::map<std::vector<long long>, std::pair<unsigned int, std::pair<Point<dim>, Point<dim> > > > count;
+      for (const auto &v : Utilities::MPI::all_gather(comm, local_edges))
+        for (const auto &e : v)
+        {
+          auto &c = count[key(e.first, e.second)];
+          c.first += 1;
+          c.second = e;
+        }
+      std::vector<std::pair<Point<dim>, Point<dim> > > rim;
+      for (const auto &c : count)
+        if (c.second.first == 1)
+          rim.push_back(c.second.second);
+      AssertThrow(!rim.empty(), ExcMessage("boundary id for rim edges not found in mesh"));
+      return rim;
+    }
+
+    // Vorgegebene Spatelverschiebung (nur z-Komponente) mit weichem Auslauf zum Rand der Spatelflaeche:
+    // u_z(X) = value * phi(d), d = Abstand von X (Referenzlage) zur naechsten Randkante,
+    // phi = f + (1-f) * s(d/w), s(t) = 3t^2 - 2t^3 fuer t < 1, sonst 1 (f = Randanteil, w = Auslaufbreite).
+    template <int dim>
+    class SpatulaTaperedDisplacement : public Function<dim>
+    {
+      public:
+        SpatulaTaperedDisplacement(const double value, const unsigned int n_components, const unsigned int z_component,
+                                   const std::vector<std::pair<Point<dim>, Point<dim> > > &rim,
+                                   const double width, const double edge_factor)
+          : Function<dim>(n_components), value_z(value), z_comp(z_component), rim(rim), w(width), f(edge_factor) {}
+
+        double value(const Point<dim> &p, const unsigned int component = 0) const override
+        {
+          if (component != z_comp)
+            return 0.0;
+          double d = std::numeric_limits<double>::max();
+          for (const auto &e : rim)
+          {
+            const Tensor<1,dim> ab = e.second - e.first;
+            const double t = std::max(0.0, std::min(1.0, ((p - e.first) * ab) / (ab * ab)));
+            d = std::min(d, p.distance(e.first + t * ab));
+          }
+          const double t = std::min(1.0, d / w);
+          return value_z * (f + (1.0 - f) * t * t * (3.0 - 2.0 * t));
+        }
+
+      private:
+        const double value_z;
+        const unsigned int z_comp;
+        const std::vector<std::pair<Point<dim>, Point<dim> > > &rim;
+        const double w, f;
+    };
     // Full-brain simulations
     template <int dim>
     class FullBrainBase : public Solid<dim>
@@ -14354,6 +14449,16 @@ lap(PhaseProbe::RESIDUAL);
                   this->triangulation.execute_coarsening_and_refinement();
               }
 
+              // Randkanten der Spatelflaechen fuer den weichen Auslauf der Verschiebung (nach der Verfeinerung)
+              if (this->parameters.spatula_taper_width > 0.0)
+              {
+                  rim_A = boundary_patch_rim_edges(this->triangulation, 11, this->mpi_communicator);
+                  rim_B = boundary_patch_rim_edges(this->triangulation, 12, this->mpi_communicator);
+                  this->pcout << "Spatel-Auslauf: Breite " << this->parameters.spatula_taper_width
+                              << " mm, Randanteil " << this->parameters.spatula_taper_edge_factor
+                              << ", Randkanten " << rim_A.size() << " (id 11) / " << rim_B.size() << " (id 12)" << std::endl;
+              }
+
               std::set<types::material_id> unique_material_ids;
               std::set<types::boundary_id> unique_boundary_ids;
 
@@ -14376,6 +14481,9 @@ lap(PhaseProbe::RESIDUAL);
                   std::cout << static_cast<unsigned int>(id) << " ";
               std::cout << std::endl;
             }
+
+            // Randkanten der Spatelflaechen (nur bei 'Spatula taper width' > 0)
+            std::vector<std::pair<Point<dim>, Point<dim> > > rim_A, rim_B;
 
             virtual void define_tracked_vertices(std::vector<Point<dim> > &tracked_vertices) override
             {
@@ -14436,6 +14544,18 @@ lap(PhaseProbe::RESIDUAL);
               // Apply displacement to the two spatula surfaces (opposite z-direction)
               if (this->parameters.load_type == "displacement") {
                   const std::vector<double> valueA = get_dirichlet_load(11,2);
+                  const std::vector<double> valueB = get_dirichlet_load(12,2);
+                  const double w = this->parameters.spatula_taper_width;
+                  if (w > 0.0) {
+                      // Weicher Auslauf zum Spatelrand; Inkrement * phi(X) ergibt aufsummiert u_z = u_spatel * phi(X)
+                      const double f = this->parameters.spatula_taper_edge_factor;
+                      VectorTools::interpolate_boundary_values(this->dof_handler_ref, 11,
+                          SpatulaTaperedDisplacement<dim>(valueA[2], this->n_components, this->z_displacement.component, rim_A, w, f),
+                          constraints, this->fe.component_mask(this->z_displacement));
+                      VectorTools::interpolate_boundary_values(this->dof_handler_ref, 12,
+                          SpatulaTaperedDisplacement<dim>(valueB[2], this->n_components, this->z_displacement.component, rim_B, w, f),
+                          constraints, this->fe.component_mask(this->z_displacement));
+                  } else {
                   VectorTools::interpolate_boundary_values(
                       this->dof_handler_ref,
                           11,
@@ -14443,13 +14563,13 @@ lap(PhaseProbe::RESIDUAL);
                           constraints,
                           this->fe.component_mask(this->z_displacement));
 
-                  const std::vector<double> valueB = get_dirichlet_load(12,2);
                   VectorTools::interpolate_boundary_values(
                       this->dof_handler_ref,
                           12,
                           Functions::ConstantFunction<dim>(valueB[2],this->n_components),
                           constraints,
                           this->fe.component_mask(this->z_displacement));
+                  }
               }
             }
 
