@@ -7267,16 +7267,12 @@ lap(PhaseProbe::RESIDUAL);
 
       data_out.build_patches(mapping, degree_displ);
 
-      // One file per compute node (MPI-IO within each group) instead of one file per rank
-      MPI_Comm node_comm;
-      MPI_Comm_split_type(mpi_communicator, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &node_comm);
-      const unsigned int is_node_leader = (dealii::Utilities::MPI::this_mpi_process(node_comm) == 0) ? 1 : 0;
-      MPI_Comm_free(&node_comm);
-      const unsigned int n_nodes = dealii::Utilities::MPI::sum(is_node_leader, mpi_communicator);
-
+      // One file per rank (n_groups = 0, no MPI-IO). Measured on Fritz (HR channel, 8 nodes / 576 ranks,
+      // ~1.2 GB per output on NFS WORK): 72 ranks per shared file 176 s, 8 ranks per file 33 s,
+      // one file per rank 2.8 s. Shared-file MPI-IO on NFS gets slower with every writer per file.
       const std::string filename_pvtu
         = data_out.write_vtu_with_pvtu_record(parameters.output_directory + "/", "solution",
-                                              timestep, mpi_communicator, 5, n_nodes);
+                                              timestep, mpi_communicator, 5, 0);
 
       // Time dependent data master file
       if (this_mpi_process == 0)
