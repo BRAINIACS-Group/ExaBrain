@@ -17,6 +17,7 @@ SET(TARGET "nonlinear-poro-viscoelasticity")
 # page of the documentation.
 SET(TARGET_SRC
   ${TARGET}.cc
+  adavn.cc
   )
 
 # Usually, you will not need to modify anything beyond this point...

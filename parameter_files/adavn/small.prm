@@ -1,0 +1,73 @@
+subsection global
+  set input directory = .
+end
+
+subsection ADAVN
+  set Enabled = true
+  set Case = normal_pressure
+  set Vessel ID = 2958
+  set Arclength start m = 0.001
+  set Arclength end m = 0.010
+  set Wall thickness mm = 2
+  set Radial cells = 4
+  set Circumferential cells = 40
+  set Axial cells = 21
+  set Forcing file = forcing.csv
+  set Mesh file = annulus.inp
+end
+
+subsection Finite element system
+  set Polynomial degree displ = 2
+  set Polynomial degree pore = 1
+  set Quadrature order = 3
+end
+
+subsection geometry@[type=hydro_graz]
+  set Mapping degree = 1
+end
+
+# Visco-Ogden tissue parameters from the branch compression relaxation example.
+subsection Material properties
+  set material = visco-Ogden
+  set lambda = 1.288e4
+  set eigen solver = QL Implicit Shifts
+  set mu1 = -16.16
+  set mu2 = 1.0
+  set mu3 = 0.0
+  set alpha1 = -13.83
+  set alpha2 = 26.22
+  set alpha3 = 1.0
+  set mu1_1 = -45.38
+  set mu2_1 = 0.0
+  set mu3_1 = 0.0
+  set alpha1_1 = -13.28
+  set alpha2_1 = 1.0
+  set alpha3_1 = 1.0
+  set viscosity_1 = 8595.0
+  set seepage definition = Markert
+  set initial solid volume fraction = 0.75
+  set compaction point = 0.75
+  set kappa = 1
+  set initial intrinsic permeability = 1.811e-8
+  set fluid viscosity = 0.89e-3
+  set gravity term = false
+end
+
+subsection Nonlinear solver
+  set Linear solver = MumpsDirect
+  set Max iterations Newton-Raphson = 50
+  set Tolerance force = 1e-8
+  set Tolerance displacement = 1e-8
+  set Tolerance pore pressure = 1e-8
+end
+
+subsection Time
+  set End time = 600
+  set Time step size = 0.01
+end
+
+subsection Output parameters
+  set output directory = output
+  set Output files = none
+  set Eigenvalue analysis = false
+end
