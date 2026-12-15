@@ -54,3 +54,11 @@ DEAL_II_INITIALIZE_CACHED_VARIABLES()
 SET (CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=native")
 PROJECT(${TARGET})
 DEAL_II_INVOKE_AUTOPILOT()
+
+# Regression tests (run with "ctest" in the build directory)
+ENABLE_TESTING()
+FOREACH(_solver MumpsDirect BLRNewt)
+  ADD_TEST(NAME regression_small_${_solver}
+    COMMAND ${CMAKE_SOURCE_DIR}/tests/run_regression.sh $<TARGET_FILE:${TARGET}> ${_solver}
+            ${CMAKE_BINARY_DIR}/tests/${_solver} ${DEAL_II_MPIEXEC} ${DEAL_II_MPIEXEC_NUMPROC_FLAG} 2)
+ENDFOREACH()

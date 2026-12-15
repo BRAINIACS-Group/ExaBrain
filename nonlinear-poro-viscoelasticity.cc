@@ -1,36 +1,24 @@
-/* ---------------------------------------------------------------------
+/* -----------------------------------------------------------------------------
  *
- * Copyright (C) 2010 - 2020 by the deal.II authors and
- *                              Ester Comellas and Jean-Paul Pelteret
+ * SPDX-License-Identifier: LGPL-2.1-or-later
+ * Copyright (C) 2018 by Ester Comellas
+ * Copyright (C) 2018 by Jean-Paul Pelteret
+ * Copyright (C) 2021 - 2026 by Friedrich-Alexander-Universitaet
+ *                              Erlangen-Nuernberg (FAU)
  *
- * This file is part of the deal.II library.
+ * This file is part of ExaBrain. It is based on the program
+ * Nonlinear_PoroViscoelasticity of the deal.II code gallery.
  *
- * The deal.II library is free software; you can use it, redistribute
- * it, and/or modify it under the terms of the GNU Lesser General
- * Public License as published by the Free Software Foundation; either
- * version 2.1 of the License, or (at your option) any later version.
- * The full text of the license can be found in the file LICENSE at
- * the top level of the deal.II distribution.
+ * -----------------------------------------------------------------------------
  *
- * ---------------------------------------------------------------------
- */
-
-/*  Nonlinear poro-viscoelasticity 
- *  Authors: Ester Comellas and Jean-Paul Pelteret,
- *           University of Erlangen-Nuremberg, 2018
- *  
- *  This program is free software: you can redistribute it and/or modify
- *  it under the terms of the GNU General Public License as published by
- *  the Free Software Foundation, either version 3 of the License, or
- *  (at your option) any later version.
- *  
- *  This program is distributed in the hope that it will be useful,
- *  but WITHOUT ANY WARRANTY; without even the implied warranty of
- *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- *  GNU General Public License for more details.
- *  
- *  You should have received a copy of the GNU General Public License
- *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ * Authors of ExaBrain:
+ *          Alexander Greiner (main developer),
+ *          Friedrich-Alexander-Universitaet Erlangen-Nuernberg
+ *          with contributions by Jan Hinrichsen and Marco Feder
+ *
+ * Authors of the original program:
+ *          Ester Comellas and Jean-Paul Pelteret,
+ *          University of Erlangen-Nuremberg, 2018
  */
 
 // We start by including all the necessary deal.II header files and some C++
