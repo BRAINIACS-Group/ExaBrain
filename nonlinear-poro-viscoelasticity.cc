@@ -14221,15 +14221,9 @@ lap(PhaseProbe::RESIDUAL);
         private:
             virtual void make_grid() override 
             {
-              // import external geometry: set path to file (TODO: add to parameter file) OAS1_0002_MR1_UCD_HR.inp
-              //std::ifstream input_path("/Users/alexandergreiner/Desktop/Promotion/simulations/full_brain/indentation_brains/OAS1_0002_MR1_UCD_coarse.inp");
-              //std::ifstream input_path("/Users/alexandergreiner/Desktop/Promotion/simulations/full_brain/indentation_brains/OAS1_0002_MR1_UCD_noCSF_superior.inp");
-              //std::ifstream input_path("/Users/alexandergreiner/Desktop/Promotion/simulations/full_brain/indentation_brains/OAS1_0002_MR1_UCD_HR.inp");
-              //std::ifstream input_path("/home/hpc/iwtm/iwtm107h/full-brain/indentation/OAS1_0002_MR1_UCD_noCSF_superior.inp");
-              // Netz aus 'Mesh file' (subsection geometry); leer = alter HR-Pfad auf Fritz
-              const std::string mesh_file = this->parameters.mesh_file.empty()
-                  ? std::string("/home/hpc/iwtm/iwtm107h/full-brain/indentation/OAS1_0002_MR1_UCD_HR.inp")
-                  : this->parameters.mesh_file;
+              // Netz aus 'Mesh file' (subsection geometry)
+              const std::string mesh_file = this->parameters.mesh_file;
+              AssertThrow(!mesh_file.empty(), ExcMessage("full_brain_indenter: 'Mesh file' is not set"));
               std::ifstream input_path(mesh_file);
               AssertThrow(input_path.good(), ExcMessage("Mesh file <" + mesh_file + "> not found"));
               dealii::GridIn<dim> gridIn;

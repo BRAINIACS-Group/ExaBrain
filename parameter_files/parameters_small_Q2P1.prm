@@ -265,7 +265,7 @@ end
 
 subsection Output parameters
   
-  set output directory = /Users/alexandergreiner/Desktop/Promotion/simulations/benchmark_dealii-X/small_Q2P1
+  set output directory = ./results
   #set output directory = {simulation_output_directory}
   
   # Paraview output files to generate: none | bcs | solution | all
